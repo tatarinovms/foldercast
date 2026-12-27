@@ -4,6 +4,15 @@
 
 Веб-интерфейса нет — только YAML-конфиг, параметры командной строки и два HTTP-эндпоинта: `/healthz` и `/status`.
 
+## Скачать готовый бинарник
+
+Готовые статические сборки публикуются в релизах двух репозиториев:
+
+- **GitVerse:** [gitverse.ru/tatarinovms/foldercast/releases](https://gitverse.ru/tatarinovms/foldercast/releases) — прямая ссылка на архив для Linux amd64: [`folder-radio_0.1.0_linux_amd64.tar.gz`](https://gitverse.ru/tatarinovms/foldercast/releases/download/v0.1.0/folder-radio_0.1.0_linux_amd64.tar.gz)
+- **GitHub:** [github.com/tatarinovms/foldercast/releases](https://github.com/tatarinovms/foldercast/releases)
+
+В каждом релизе — архивы `folder-radio_<версия>_linux_<архитектура>.tar.gz` для `amd64`, `arm64`, `armv7` и `armv6`, а также `checksums.txt` (SHA-256).
+
 ## Возможности
 
 - Единый долгоживущий процесс FFmpeg: H.264 High / yuv420p / CBR / GOP 1 с + AAC-LC 44.1 кГц стерео, вывод FLV на RTMP.
@@ -32,18 +41,23 @@ go build -o folder-radio ./cmd/radio
 
 Флаг `-config` задаёт путь к YAML-конфигу (по умолчанию `config.yaml` в текущем каталоге), флаг `-version` печатает версию сборки.
 
+Зеркало репозитория на GitVerse: `git clone https://gitverse.ru/tatarinovms/foldercast.git`.
+
 ### Релизы
 
-Релиз собирается автоматически на GitHub Actions по тегу вида `v1.2.3` (workflow `.github/workflows/release.yml`, GoReleaser, конфигурация в `.goreleaser.yaml`):
+Релизы собираются автоматически по тегу вида `v1.2.3`:
+
+- **GitHub Actions** — workflow `.github/workflows/release.yml` с GoReleaser (`.goreleaser.yaml`); релиз и архивы появляются в GitHub Releases.
+- **GitVerse CI/CD** — workflow `.gitverse/workflows/release.yaml`; скрипт `scripts/build_gitverse_release.sh` собирает те же четыре архива и `checksums.txt`, после чего `actions/create-release@v1` публикует релиз, используя секрет `build_rutube` (право «Репозитории → Запись»). После публикации CI проверяет публичный JSON релиза и скачивает все вложения для сверки контрольных сумм. RC-теги `vX.Y.Z-rc.N` проходят тесты и сборку, но релиз не публикуют — архивы остаются артефактом запуска.
 
 ```bash
 git tag v1.2.3
 git push origin v1.2.3
 ```
 
-В GitHub Releases появляются архивы `folder-radio_<версия>_linux_<архитектура>.tar.gz` для `amd64`, `arm64`, `armv7`, `armv6`, файл контрольных сумм `checksums.txt`, changelog и исходники. Внутри архива: статически собранный бинарник `folder-radio` (CGO отключён, `-trimpath`, версия/коммит/дата передаются через `-ldflags`), `README.md`, `config.example.yaml`, `LICENSE` и тексты лицензии шрифта в `licenses/`.
+Тег отправляется в оба репозитория (в основном — `git push origin <тег>`, в зеркальном GitVerse-репозитории — такой же тег). В каждом релизе — архивы `folder-radio_<версия>_linux_<архитектура>.tar.gz` для `amd64`, `arm64`, `armv7`, `armv6` и `checksums.txt`. Внутри архива: статически собранный бинарник `folder-radio` (CGO отключён, `-trimpath`, версия/коммит/дата передаются через `-ldflags`), `README.md`, `config.example.yaml`, `LICENSE` и тексты лицензии шрифта в `licenses/`.
 
-Перед релизом workflow запускает `go test ./...`; обычные push и pull request проверяет workflow CI (`.github/workflows/ci.yml`: `gofmt`, `go vet`, `go test -race ./...`). Локально собрать снимок релиза можно командой `goreleaser release --snapshot --clean`.
+Перед релизом workflow запускает `go test ./...`; обычные push и pull request в GitHub проверяет workflow CI (`.github/workflows/ci.yml`: `gofmt`, `go vet`, `go test -race ./...`). Локально собрать снимок релиза можно командой `goreleaser release --snapshot --clean` или `bash scripts/build_gitverse_release.sh dist/gitverse 0.1.0`.
 
 ## Конфигурация
 

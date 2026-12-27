@@ -1,0 +1,213 @@
+name: Build and publish GitVerse release
+
+'on':
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate stable or CI-only RC tag
+        id: version
+        shell: bash
+        env:
+          REF_NAME: ${{ gitverse.ref_name }}
+        run: |
+          if [[ ! $REF_NAME =~ ^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            echo 'Expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N without leading zeros' >&2
+            exit 2
+          fi
+          number=${BASH_REMATCH[1]}
+          publish=false
+          if [[ -z ${BASH_REMATCH[5]} ]]; then publish=true; fi
+          output_file=${GITHUB_OUTPUT:-${GITVERSE_OUTPUT:-}}
+          : "${output_file:?Missing runner step output file}"
+          printf 'number=%s\npublish=%s\n' "$number" "$publish" >> "$output_file"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install ffmpeg
+        shell: bash
+        run: |
+          if command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -filters 2>/dev/null | grep -q ' drawtext '; then
+            echo 'ffmpeg with drawtext already installed'
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+
+      - name: Run Go tests
+        shell: bash
+        run: go test -race ./...
+
+      - name: Build and verify Linux archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          bash scripts/build_gitverse_release.sh dist/gitverse "$VERSION"
+          (cd dist/gitverse && sha256sum -c checksums.txt)
+
+      - name: Upload CI-only RC archives
+        if: ${{ steps.version.outputs.publish != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: foldercast-ci-${{ gitverse.ref_name }}
+          path: dist/gitverse/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Compose changelog from history
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        id: changelog
+        shell: bash
+        run: |
+          output_file=${GITHUB_OUTPUT:-${GITVERSE_OUTPUT:-}}
+          : "${output_file:?Missing runner step output file}"
+          delimiter=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+          previous=$(git describe --tags --match 'v[0-9]*' --exclude '*-*' --abbrev=0 HEAD^ 2>/dev/null || true)
+          range=HEAD
+          if [[ -n $previous ]]; then range="$previous..HEAD"; fi
+          {
+            printf 'body<<%s\n' "$delimiter"
+            printf '%s\n\n' 'folder-radio: онлайн-радио из папки с музыкой с трансляцией на Rutube. Статические бинарники для Linux: amd64, arm64, armv7, armv6.'
+            printf '%s\n\n' 'В каждом архиве: бинарник folder-radio, README.md, config.example.yaml, LICENSE и лицензии встроенного шрифта. Целостность архивов проверяйте по checksums.txt.'
+            git log --no-merges -n 150 --format='- %s (%h)' "$range" --
+            printf '%s\n' "$delimiter"
+          } >> "$output_file"
+
+      - name: Require CI publication key
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        shell: bash
+        env:
+          RELEASE_API_KEY: ${{ secrets.build_rutube }}
+        run: |
+          if [[ -z $RELEASE_API_KEY ]]; then
+            echo 'Set the build_rutube GitVerse CI secret with Репозитории: Запись permission.' >&2
+            exit 1
+          fi
+
+      - name: Publish stable GitVerse release
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        uses: actions/create-release@v1
+        with:
+          api_key: ${{ secrets.build_rutube }}
+          title: foldercast ${{ gitverse.ref_name }}
+          body: ${{ steps.changelog.outputs.body }}
+          files: |
+            dist/gitverse/checksums.txt
+            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_amd64.tar.gz
+            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_arm64.tar.gz
+            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_armv7.tar.gz
+            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_armv6.tar.gz
+          draft: false
+          pre_release: false
+
+      - name: Verify public GitVerse release JSON and downloads
+        if: ${{ steps.version.outputs.publish == 'true' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf -- "$verify_dir"' EXIT
+          python3 - "$VERSION" dist/gitverse "$verify_dir" <<'PY'
+          import http.client
+          import json
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          opener = urllib.request.build_opener(NoRedirect())
+
+
+          def fetch(url, limit, accept):
+              request = urllib.request.Request(url, headers={"Accept": accept})
+              for attempt in range(5):
+                  try:
+                      with opener.open(request, timeout=30) as response:
+                          if response.status != 200:
+                              raise SystemExit(f"Expected HTTP 200: {url}")
+                          body = response.read(limit + 1)
+                          if len(body) > limit:
+                              raise SystemExit(f"Response exceeded size limit: {url}")
+                          return body
+                  except urllib.error.HTTPError as error:
+                      code = error.code
+                      error.close()
+                      if code not in (404, 429) and not 500 <= code < 600:
+                          raise SystemExit(f"Unexpected HTTP {code}: {url}") from None
+                      if attempt == 4:
+                          raise SystemExit(f"HTTP {code}: {url}") from None
+                  except (OSError, http.client.HTTPException) as error:
+                      if attempt == 4:
+                          raise SystemExit(f"Could not fetch {url}: {error}") from None
+                  time.sleep(2 ** attempt)
+
+
+          version, built, verify = sys.argv[1:]
+          tag = f"v{version}"
+          built, verify = Path(built), Path(verify)
+          origin = "https://gitverse.ru"
+          repo = "/tatarinovms/foldercast"
+          # Anonymous frontend JSON, not the documented authenticated API or SSR HTML.
+          metadata_url = f"{origin}/api/repos{repo}/releases/tags/{tag}"
+          release = json.loads(fetch(metadata_url, 8 << 20, "application/json"))
+          flags = ("isDraft", "isPrerelease", "isAuthorizedOnly")
+          if not isinstance(release, dict) or release.get("tagName") != tag or any(
+              release.get(flag) is not False for flag in flags
+          ):
+              raise SystemExit(f"Expected a public stable release for {tag}")
+          base = f"{origin}{repo}/releases/download/{tag}"
+          names = ["checksums.txt"] + [
+              f"folder-radio_{version}_linux_{arch}.tar.gz"
+              for arch in ("amd64", "arm64", "armv7", "armv6")
+          ]
+          expected = {name: f"{base}/{name}" for name in names}
+          attachments = release.get("attachments")
+          if not isinstance(attachments, list) or len(attachments) != len(expected):
+              raise SystemExit("Expected exactly five attachments: four archives and checksums.txt")
+          seen = set()
+          for asset in attachments:
+              name = asset.get("name") if isinstance(asset, dict) else None
+              if not isinstance(name, str) or name not in expected or name in seen:
+                  raise SystemExit("Unexpected or duplicate release attachment")
+              if asset.get("downloadUrl") != expected[name]:
+                  raise SystemExit(f"Unexpected public download URL for {name}")
+              seen.add(name)
+
+          for name, url in expected.items():
+              size = (built / name).stat().st_size
+              body = fetch(url, size, "*/*")
+              if len(body) != size:
+                  raise SystemExit(f"Unexpected downloaded size for {name}")
+              (verify / name).write_bytes(body)
+          checksum_lines = (verify / "checksums.txt").read_text(encoding="ascii").splitlines()
+          entries = [line.split() for line in checksum_lines]
+          if (any(len(parts) != 2 for parts in entries) or len(entries) != 4 or
+                  {parts[1].removeprefix("*") for parts in entries} != set(names[1:])):
+              raise SystemExit("checksums.txt must name all four archives exactly once")
+          PY
+          cmp dist/gitverse/checksums.txt "$verify_dir/checksums.txt"
+          (cd "$verify_dir" && sha256sum -c checksums.txt)
