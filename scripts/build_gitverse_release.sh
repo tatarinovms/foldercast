@@ -24,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp -- README.md LICENSE config.example.yaml "$stage/"
+cp -- README.md LICENSE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md config.example.yaml "$stage/"
 mkdir -- "$stage/licenses"
 cp -- assets/fonts/LICENSE-DejaVu.txt assets/fonts/AUTHORS-DejaVu.txt "$stage/licenses/"
 
@@ -47,7 +47,7 @@ build_archive() {
   env "${build_env[@]}" go build -mod=readonly -trimpath \
     -ldflags "-s -w -X main.version=$version -X main.commit=$commit -X main.date=$build_date" \
     -o "$stage/folder-radio" ./cmd/radio
-  tar -czf "$output/$archive" -C "$stage" folder-radio README.md LICENSE config.example.yaml licenses
+  tar -czf "$output/$archive" -C "$stage" folder-radio README.md LICENSE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md config.example.yaml licenses
   assets+=("$archive")
 }
 

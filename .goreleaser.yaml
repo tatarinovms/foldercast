@@ -33,6 +33,9 @@ archives:
     files:
       - README.md
       - LICENSE
+      - CONTRIBUTING.md
+      - CODE_OF_CONDUCT.md
+      - SECURITY.md
       - config.example.yaml
       - src: assets/fonts/LICENSE-DejaVu.txt
         dst: licenses/LICENSE-DejaVu.txt
