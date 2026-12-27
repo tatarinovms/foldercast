@@ -8,3 +8,6 @@ folder-radio-*
 /now_playing.txt
 
 .DS_Store
+
+__pycache__/
+*.pyc

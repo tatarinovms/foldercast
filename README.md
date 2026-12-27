@@ -48,7 +48,7 @@ go build -o folder-radio ./cmd/radio
 Релизы собираются автоматически по тегу вида `v1.2.3`:
 
 - **GitHub Actions** — workflow `.github/workflows/release.yml` с GoReleaser (`.goreleaser.yaml`); релиз и архивы появляются в GitHub Releases.
-- **GitVerse CI/CD** — workflow `.gitverse/workflows/release.yaml`; скрипт `scripts/build_gitverse_release.sh` собирает те же четыре архива и `checksums.txt`, после чего `actions/create-release@v1` публикует релиз, используя секрет `build_rutube` (право «Репозитории → Запись»). После публикации CI проверяет публичный JSON релиза и скачивает все вложения для сверки контрольных сумм. RC-теги `vX.Y.Z-rc.N` проходят тесты и сборку, но релиз не публикуют — архивы остаются артефактом запуска.
+- **GitVerse CI/CD** — workflow `.gitverse/workflows/release.yaml`; скрипт `scripts/build_gitverse_release.sh` собирает те же четыре архива и `checksums.txt`, после чего `scripts/publish_gitverse_release.py` через публичный API GitVerse создаёт релиз и загружает вложения, используя секрет `build_rutube` (право «Репозитории → Запись»). Загрузка идёт с повторами: API GitVerse иногда обрывает ответ уже после выполнения операции, поэтому скрипт перепроверяет состояние релиза и не создаёт дублей. После публикации CI проверяет публичный JSON релиза и скачивает все вложения для сверки контрольных сумм. RC-теги `vX.Y.Z-rc.N` проходят тесты и сборку, но релиз не публикуют — архивы остаются артефактом запуска.
 
 ```bash
 git tag v1.2.3

@@ -72,22 +72,17 @@ jobs:
 
       - name: Compose changelog from history
         if: ${{ steps.version.outputs.publish == 'true' }}
-        id: changelog
         shell: bash
         run: |
-          output_file=${GITHUB_OUTPUT:-${GITVERSE_OUTPUT:-}}
-          : "${output_file:?Missing runner step output file}"
-          delimiter=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
           previous=$(git describe --tags --match 'v[0-9]*' --exclude '*-*' --abbrev=0 HEAD^ 2>/dev/null || true)
           range=HEAD
           if [[ -n $previous ]]; then range="$previous..HEAD"; fi
           {
-            printf 'body<<%s\n' "$delimiter"
             printf '%s\n\n' 'folder-radio: онлайн-радио из папки с музыкой с трансляцией на Rutube. Статические бинарники для Linux: amd64, arm64, armv7, armv6.'
             printf '%s\n\n' 'В каждом архиве: бинарник folder-radio, README.md, config.example.yaml, LICENSE и лицензии встроенного шрифта. Целостность архивов проверяйте по checksums.txt.'
             git log --no-merges -n 150 --format='- %s (%h)' "$range" --
-            printf '%s\n' "$delimiter"
-          } >> "$output_file"
+          } > dist/release-notes.md
+          cat dist/release-notes.md
 
       - name: Require CI publication key
         if: ${{ steps.version.outputs.publish == 'true' }}
@@ -102,19 +97,21 @@ jobs:
 
       - name: Publish stable GitVerse release
         if: ${{ steps.version.outputs.publish == 'true' }}
-        uses: actions/create-release@v1
-        with:
-          api_key: ${{ secrets.build_rutube }}
-          title: foldercast ${{ gitverse.ref_name }}
-          body: ${{ steps.changelog.outputs.body }}
-          files: |
-            dist/gitverse/checksums.txt
-            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_amd64.tar.gz
-            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_arm64.tar.gz
-            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_armv7.tar.gz
-            dist/gitverse/folder-radio_${{ steps.version.outputs.number }}_linux_armv6.tar.gz
-          draft: false
-          pre_release: false
+        shell: bash
+        env:
+          RELEASE_API_KEY: ${{ secrets.build_rutube }}
+          TAG: ${{ gitverse.ref_name }}
+          VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          python3 scripts/publish_gitverse_release.py \
+            --owner tatarinovms --repo foldercast \
+            --tag "$TAG" --target "$(git rev-parse HEAD)" \
+            --title "foldercast $TAG" --body-file dist/release-notes.md \
+            --file dist/gitverse/checksums.txt \
+            --file "dist/gitverse/folder-radio_${VERSION}_linux_amd64.tar.gz" \
+            --file "dist/gitverse/folder-radio_${VERSION}_linux_arm64.tar.gz" \
+            --file "dist/gitverse/folder-radio_${VERSION}_linux_armv7.tar.gz" \
+            --file "dist/gitverse/folder-radio_${VERSION}_linux_armv6.tar.gz"
 
       - name: Verify public GitVerse release JSON and downloads
         if: ${{ steps.version.outputs.publish == 'true' }}
