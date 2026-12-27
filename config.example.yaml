@@ -1,0 +1,53 @@
+# Пример конфигурации folder-radio.
+# Все поля, кроме rtmp (url+key или full_url), имеют значения по умолчанию.
+
+rtmp:
+  url: "rtmp://<адрес-сервера-из-студии>/live_push"   # адрес сервера из Студии Rutube (копируется как есть); к нему добавится «/» + key
+  key: "${RUTUBE_STREAM_KEY}"           # ключ потока; поддерживается подстановка из env
+  # Альтернатива: rtmp.full_url — одна строка целиком (некоторые ключи содержат слэши).
+  # Поддерживаются оба варианта: «url + key раздельно» и «полный url».
+  # full_url: "rtmp://<адрес-сервера-из-студии>/live_push/<ключ>"
+
+audio:
+  folder: "/home/dietpi/folder-radio/music" # папка с mp3/flac/ogg/wav/m4a; пусто => режим заглушки
+  jingle: ""                # путь к джинглу; пусто => без джингла
+  jingle_every_n_tracks: 3  # вставлять джингл после каждых N треков (0 => выключено)
+  rescan_interval: 60s      # период пересканирования папки
+  extensions: [".mp3", ".flac", ".ogg", ".wav", ".m4a"]
+  recursive: false          # false => только файлы в самой папке; true => рекурсивно по подпапкам
+  shuffle: false            # перемешивать плейлист
+
+video:
+  image: "/home/dietpi/folder-radio/cover.jpg" # картинка для видео потока; пусто => режим заглушки
+  width: 1280
+  height: 720
+  fps: 30
+  show_now_playing: true              # выключить => ни файла, ни drawtext не создаются
+  now_playing_file: "/home/dietpi/folder-radio/now_playing.txt" # путь, по которому ffmpeg читает текст
+  np_format: "{artist} — {title}"     # плейсхолдеры: {artist}, {title}, {filename}
+  np_position: "bottom-left"          # top-left | top-right | bottom-left | bottom-right
+  np_margin: 40
+  np_font_size: 32
+  np_color: "white"
+  font_path: ""             # пусто => вшитый шрифт; заполнено => внешний TTF (обязан существовать)
+
+stream:
+  video_bitrate: 4000k
+  audio_bitrate: 128k
+  audio_sample_rate: 44100
+  preset: veryfast          # для слабых SBC можно ultrafast
+  reconnect_delay: 5s       # стартовая пауза перед переподключением
+  keyframe_interval: 1      # сек, обязательно для Rutube
+
+uptime_kuma:
+  enabled: false
+  push_url: ""        # полный push-URL из монитора Uptime Kuma
+  interval: 60s       # период пуша
+  timeout: 5s         # таймаут HTTP-запроса
+
+http:
+  listen: ":8080"     # служебный HTTP: /healthz, /status
+
+# Необязательное расширение: уровень логирования (debug | info | warn | error)
+log:
+  level: "info"

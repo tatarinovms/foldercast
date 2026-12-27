@@ -1,0 +1,10 @@
+# Build artifacts
+/dist/
+/folder-radio
+folder-radio-*
+
+# Local configuration (may contain the stream key)
+/config.yaml
+/now_playing.txt
+
+.DS_Store
