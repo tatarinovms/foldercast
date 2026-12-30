@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"folder-radio/internal/source"
+
 	"github.com/dhowden/tag"
 )
 
@@ -23,7 +25,7 @@ type Meta struct {
 
 // ReadMeta opens path read-only just long enough to read its metadata tags.
 func ReadMeta(path string) (Meta, error) {
-	f, err := os.Open(path)
+	f, err := source.OpenLocalMedia(path)
 	if err != nil {
 		return Meta{}, err
 	}
@@ -118,6 +120,8 @@ func BuildText(format string, meta Meta, path string) (text, source string) {
 type Result struct {
 	Text   string `json:"text"`
 	Source string `json:"source"`
+	Artist string `json:"-"`
+	Title  string `json:"-"`
 }
 
 // Resolver resolves now-playing text for track paths with an in-memory cache
@@ -165,10 +169,15 @@ func (r *Resolver) Resolve(path string) Result {
 		if !errors.Is(err, tag.ErrNoTagsFound) && !errors.Is(err, io.EOF) {
 			r.warnOnce(path, err)
 		}
-		res = Result{Text: sanitize(nameFromPath(path)), Source: "filename"}
+		name := sanitize(nameFromPath(path))
+		res = Result{Text: name, Source: "filename", Title: name}
 	} else {
 		text, source := BuildText(r.format, meta, path)
-		res = Result{Text: text, Source: source}
+		title := sanitize(meta.Title)
+		if title == "" {
+			title = sanitize(nameFromPath(path))
+		}
+		res = Result{Text: text, Source: source, Artist: sanitize(meta.Artist), Title: title}
 	}
 
 	r.mu.Lock()

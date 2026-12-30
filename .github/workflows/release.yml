@@ -4,12 +4,14 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-rc.*"
 
 permissions:
   contents: write
 
 jobs:
   release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') }}
     name: Build and publish release
     runs-on: ubuntu-latest
     steps:
@@ -23,8 +25,18 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run tests
-        run: go test ./...
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Run release checks
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+          node --test internal/api/console/console.test.js
+          python3 -m unittest discover -s scripts -p test_install_linux.py
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7

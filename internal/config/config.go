@@ -1,12 +1,17 @@
 // Package config loads, normalizes and validates the folder-radio YAML
-// configuration. String values support ${ENV_VAR} substitution and every
-// setting can be overridden with a RADIO_* environment variable.
+// configuration. String values support ${ENV_VAR} substitution; scalar
+// settings also support RADIO_* environment overrides.
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,36 +63,53 @@ func (d Duration) Duration() time.Duration { return time.Duration(d) }
 
 // RTMP holds the output address: either url+key or full_url.
 type RTMP struct {
-	URL     string `yaml:"url"`
-	Key     string `yaml:"key"`
-	FullURL string `yaml:"full_url"`
+	Disabled bool   `yaml:"disabled"`
+	URL      string `yaml:"url"`
+	Key      string `yaml:"key"`
+	FullURL  string `yaml:"full_url"`
 }
 
 // Audio holds playlist and rescan settings.
 type Audio struct {
-	Folder             string   `yaml:"folder"`
-	Jingle             string   `yaml:"jingle"`
-	JingleEveryNTracks int      `yaml:"jingle_every_n_tracks"`
-	RescanInterval     Duration `yaml:"rescan_interval"`
-	Extensions         []string `yaml:"extensions"`
-	Recursive          bool     `yaml:"recursive"`
-	Shuffle            bool     `yaml:"shuffle"`
+	Folder             string     `yaml:"folder"`
+	StateFile          string     `yaml:"state_file"`
+	FallbackFile       string     `yaml:"fallback_file"`
+	Jingle             string     `yaml:"jingle"`
+	JingleEveryNTracks int        `yaml:"jingle_every_n_tracks"`
+	RescanInterval     Duration   `yaml:"rescan_interval"`
+	Extensions         []string   `yaml:"extensions"`
+	Recursive          bool       `yaml:"recursive"`
+	Shuffle            bool       `yaml:"shuffle"`
+	Processing         Processing `yaml:"processing"`
+
+	Folders         map[string]AudioFolder `yaml:"folders"`
+	Timezone        string                 `yaml:"timezone"`
+	Schedule        []ScheduleBlock        `yaml:"schedule"`
+	Rotation        Rotation               `yaml:"rotation"`
+	TrackRepeatGap  int                    `yaml:"track_repeat_gap"`
+	ArtistRepeatGap int                    `yaml:"artist_repeat_gap"`
+	Jingles         []string               `yaml:"jingles"`
+	HourlyJingles   []string               `yaml:"hourly_jingles"`
+
+	location *time.Location
 }
 
 // Video holds the static image and now-playing overlay settings.
 type Video struct {
-	Image          string `yaml:"image"`
-	Width          int    `yaml:"width"`
-	Height         int    `yaml:"height"`
-	FPS            int    `yaml:"fps"`
-	ShowNowPlaying bool   `yaml:"show_now_playing"`
-	NowPlayingFile string `yaml:"now_playing_file"`
-	NPFormat       string `yaml:"np_format"`
-	NPPosition     string `yaml:"np_position"`
-	NPMargin       int    `yaml:"np_margin"`
-	NPFontSize     int    `yaml:"np_font_size"`
-	NPColor        string `yaml:"np_color"`
-	FontPath       string `yaml:"font_path"`
+	Image          string        `yaml:"image"`
+	FallbackImage  string        `yaml:"fallback_image"`
+	Width          int           `yaml:"width"`
+	Height         int           `yaml:"height"`
+	FPS            int           `yaml:"fps"`
+	ShowNowPlaying bool          `yaml:"show_now_playing"`
+	NowPlayingFile string        `yaml:"now_playing_file"`
+	NPFormat       string        `yaml:"np_format"`
+	NPPosition     string        `yaml:"np_position"`
+	NPMargin       int           `yaml:"np_margin"`
+	NPFontSize     int           `yaml:"np_font_size"`
+	NPColor        string        `yaml:"np_color"`
+	FontPath       string        `yaml:"font_path"`
+	Template       VideoTemplate `yaml:"template"`
 }
 
 // Stream holds encoder and reconnect settings.
@@ -102,15 +124,69 @@ type Stream struct {
 
 // UptimeKuma holds push-monitor settings.
 type UptimeKuma struct {
-	Enabled  bool     `yaml:"enabled"`
-	PushURL  string   `yaml:"push_url"`
-	Interval Duration `yaml:"interval"`
-	Timeout  Duration `yaml:"timeout"`
+	Enabled            bool     `yaml:"enabled"`
+	PushURL            string   `yaml:"push_url"`
+	Interval           Duration `yaml:"interval"`
+	Timeout            Duration `yaml:"timeout"`
+	FallbackAlertDelay Duration `yaml:"fallback_alert_delay"` // zero: fallback remains up
 }
 
 // HTTP holds the service HTTP listener address.
 type HTTP struct {
-	Listen string `yaml:"listen"`
+	Listen             string `yaml:"listen"`
+	AdminEnabled       bool   `yaml:"admin_enabled"`
+	AdminToken         string `yaml:"-"` // environment only; never written to YAML
+	AdminHTTPSOrigin   string `yaml:"admin_https_origin"`
+	AdminSettingsWrite bool   `yaml:"admin_settings_write"`
+}
+
+const AdminUser = "operator"
+
+var operatorToken = regexp.MustCompile(`^[A-Za-z0-9_-]{32,128}$`)
+
+// ValidateAdmin is also called before binding, for programmatic configs.
+func (h HTTP) ValidateAdmin(stateFile string) error {
+	if !h.AdminEnabled {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(h.Listen)
+	ip, ipErr := netip.ParseAddr(host)
+	_, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || ipErr != nil || !ip.IsLoopback() || ip.Zone() != "" || portErr != nil {
+		return fmt.Errorf("admin requires a literal loopback http.listen with a numeric port")
+	}
+	if h.AdminHTTPSOrigin != "" && !validAdminHTTPSOrigin(h.AdminHTTPSOrigin) {
+		return fmt.Errorf("http.admin_https_origin requires one canonical HTTPS origin (hostname and optional non-default port, no trailing slash)")
+	}
+	if !operatorToken.MatchString(h.AdminToken) {
+		return fmt.Errorf("admin requires RADIO_HTTP_ADMIN_TOKEN (32–128 URL-safe characters)")
+	}
+	if strings.TrimSpace(stateFile) == "" {
+		return fmt.Errorf("admin requires audio.state_file for the queue and history")
+	}
+	return nil
+}
+
+var originHost = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+func validAdminHTTPSOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || len(u.Hostname()) > 253 || !originHost.MatchString(u.Hostname()) || raw != "https://"+u.Host {
+		return false
+	}
+	host := u.Hostname()
+	// Accept canonical IPv4 or DNS names, not alternate browser IPv4 spellings.
+	lastLabel := host[strings.LastIndex(host, ".")+1:]
+	if lastLabel[0] < 'a' || lastLabel[0] > 'z' {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is4() || ip.String() != host {
+			return false
+		}
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n != 0 && n != 443 && strconv.FormatUint(n, 10) == port && u.Host == host+":"+port
+	}
+	return u.Host == host
 }
 
 // Log holds logging settings (optional extension of the spec).
@@ -126,6 +202,7 @@ type Config struct {
 	Stream     Stream     `yaml:"stream"`
 	UptimeKuma UptimeKuma `yaml:"uptime_kuma"`
 	HTTP       HTTP       `yaml:"http"`
+	HTTPAudio  HTTPAudio  `yaml:"http_audio"`
 	Log        Log        `yaml:"log"`
 }
 
@@ -133,6 +210,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Audio: Audio{
+			StateFile:          "player_state.json",
 			JingleEveryNTracks: 3,
 			RescanInterval:     Duration(60 * time.Second),
 			Extensions:         []string{".mp3", ".flac", ".ogg", ".wav", ".m4a"},
@@ -161,22 +239,76 @@ func Default() Config {
 			Interval: Duration(60 * time.Second),
 			Timeout:  Duration(5 * time.Second),
 		},
-		HTTP: HTTP{Listen: ":8080"},
-		Log:  Log{Level: "info"},
+		HTTP:      HTTP{Listen: "127.0.0.1:8080"},
+		HTTPAudio: HTTPAudio{Listen: "127.0.0.1:8090", Path: "/radio.mp3"},
+		Log:       Log{Level: "info"},
 	}
 }
 
 // LoadFile reads, expands and validates a YAML config file.
 func LoadFile(path string) (*Config, error) {
+	cfg, _, err := loadFile(path)
+	return cfg, err
+}
+
+func loadFile(path string) (*Config, []byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config %s: %w", path, err)
+		return nil, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 	cfg, err := Load(data, os.LookupEnv)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return cfg, nil
+	if err := cfg.ValidateWritableOutputs(path); err != nil {
+		return nil, nil, err
+	}
+	return cfg, data, nil
+}
+
+// ValidateWritableOutputs protects the YAML from atomic replacement by a
+// runtime output. It is shared by startup, Settings, and doctor. Diagnostics
+// from this check must contain only field names, never filesystem paths.
+func (c *Config) ValidateWritableOutputs(configPath string) error {
+	abs, err := filepath.Abs(configPath)
+	if err != nil {
+		return fmt.Errorf("cannot check configuration file identity")
+	}
+	// Stat follows symlinks in both the final component and parent directories.
+	// Use the original path so a symlink followed by '..' has OS semantics.
+	info, err := os.Stat(configPath)
+	if err != nil {
+		return fmt.Errorf("cannot check configuration file identity")
+	}
+	check := func(field, path string) error {
+		if path == "" {
+			return nil
+		}
+		if path == abs {
+			return fmt.Errorf("%s must not point to the configuration file", field)
+		}
+		target, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			// A checkpoint or now-playing file need not exist yet. With no
+			// resolved target, it cannot share the existing YAML's identity.
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%s: cannot check destination file identity", field)
+		}
+		// Includes resolved-path matches as well as distinct hardlink names.
+		if os.SameFile(info, target) {
+			return fmt.Errorf("%s must not point to the configuration file", field)
+		}
+		return nil
+	}
+	if err := check("audio.state_file", c.Audio.StateFile); err != nil {
+		return err
+	}
+	if c.Video.ShowNowPlaying {
+		return check("video.now_playing_file", c.Video.NowPlayingFile)
+	}
+	return nil
 }
 
 // Load parses YAML data using lookup for ${ENV} expansion and RADIO_* overrides.
@@ -186,7 +318,7 @@ func Load(data []byte, lookup func(string) (string, bool)) (*Config, error) {
 	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parse yaml: %w", err)
+		return nil, fmt.Errorf("invalid YAML syntax (details omitted to protect configuration values)")
 	}
 	if doc.Kind == yaml.DocumentNode && len(doc.Content) > 0 {
 		if err := expandEnv(&doc, lookup); err != nil {
@@ -196,14 +328,14 @@ func Load(data []byte, lookup func(string) (string, bool)) (*Config, error) {
 	cfg := Default()
 	if doc.Kind != 0 && len(doc.Content) > 0 {
 		if err := doc.Decode(&cfg); err != nil {
-			return nil, fmt.Errorf("decode yaml: %w", err)
+			return nil, fmt.Errorf("invalid YAML field types (details omitted to protect configuration values)")
 		}
 	}
 	if err := applyEnvOverrides(&cfg, lookup); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", cfg.Redact(err.Error()))
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", cfg.Redact(err.Error()))
 	}
 	return &cfg, nil
 }
@@ -303,7 +435,7 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 		if v, ok := lookup(name); ok {
 			n, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {
-				fail(name, fmt.Errorf("invalid integer %q", v))
+				fail(name, fmt.Errorf("invalid integer"))
 				return
 			}
 			*dst = n
@@ -313,7 +445,7 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 		if v, ok := lookup(name); ok {
 			b, err := strconv.ParseBool(strings.TrimSpace(v))
 			if err != nil {
-				fail(name, fmt.Errorf("invalid boolean %q", v))
+				fail(name, fmt.Errorf("invalid boolean"))
 				return
 			}
 			*dst = b
@@ -323,23 +455,35 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 		if v, ok := lookup(name); ok {
 			d, err := time.ParseDuration(strings.TrimSpace(v))
 			if err != nil {
-				fail(name, fmt.Errorf("invalid duration %q", v))
+				fail(name, fmt.Errorf("invalid duration"))
 				return
 			}
 			*dst = Duration(d)
 		}
 	}
 
+	boolean("RADIO_RTMP_DISABLED", &cfg.RTMP.Disabled)
 	str("RADIO_RTMP_URL", &cfg.RTMP.URL)
 	str("RADIO_RTMP_KEY", &cfg.RTMP.Key)
 	str("RADIO_RTMP_FULL_URL", &cfg.RTMP.FullURL)
 
 	str("RADIO_AUDIO_FOLDER", &cfg.Audio.Folder)
+	str("RADIO_AUDIO_STATE_FILE", &cfg.Audio.StateFile)
+	str("RADIO_AUDIO_FALLBACK_FILE", &cfg.Audio.FallbackFile)
 	str("RADIO_AUDIO_JINGLE", &cfg.Audio.Jingle)
 	integer("RADIO_AUDIO_JINGLE_EVERY_N_TRACKS", &cfg.Audio.JingleEveryNTracks)
 	dur("RADIO_AUDIO_RESCAN_INTERVAL", &cfg.Audio.RescanInterval)
 	boolean("RADIO_AUDIO_RECURSIVE", &cfg.Audio.Recursive)
 	boolean("RADIO_AUDIO_SHUFFLE", &cfg.Audio.Shuffle)
+	integer("RADIO_AUDIO_NORMALIZE_LUFS", &cfg.Audio.Processing.NormalizeLUFS)
+	integer("RADIO_AUDIO_LIMITER_DBFS", &cfg.Audio.Processing.LimiterDBFS)
+	dur("RADIO_AUDIO_FADE_DURATION", &cfg.Audio.Processing.FadeDuration)
+	str("RADIO_AUDIO_TIMEZONE", &cfg.Audio.Timezone)
+	if v, ok := lookup("RADIO_AUDIO_ROTATION"); ok {
+		cfg.Audio.Rotation = Rotation(v)
+	}
+	integer("RADIO_AUDIO_TRACK_REPEAT_GAP", &cfg.Audio.TrackRepeatGap)
+	integer("RADIO_AUDIO_ARTIST_REPEAT_GAP", &cfg.Audio.ArtistRepeatGap)
 	if v, ok := lookup("RADIO_AUDIO_EXTENSIONS"); ok {
 		var exts []string
 		for _, part := range strings.Split(v, ",") {
@@ -351,6 +495,7 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 	}
 
 	str("RADIO_VIDEO_IMAGE", &cfg.Video.Image)
+	str("RADIO_VIDEO_FALLBACK_IMAGE", &cfg.Video.FallbackImage)
 	integer("RADIO_VIDEO_WIDTH", &cfg.Video.Width)
 	integer("RADIO_VIDEO_HEIGHT", &cfg.Video.Height)
 	integer("RADIO_VIDEO_FPS", &cfg.Video.FPS)
@@ -362,6 +507,15 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 	integer("RADIO_VIDEO_NP_FONT_SIZE", &cfg.Video.NPFontSize)
 	str("RADIO_VIDEO_NP_COLOR", &cfg.Video.NPColor)
 	str("RADIO_VIDEO_FONT_PATH", &cfg.Video.FontPath)
+	boolean("RADIO_VIDEO_TEMPLATE_ENABLED", &cfg.Video.Template.Enabled)
+	str("RADIO_VIDEO_TEMPLATE_BACKGROUND", &cfg.Video.Template.Background)
+	str("RADIO_VIDEO_TEMPLATE_LOGO", &cfg.Video.Template.Logo)
+	str("RADIO_VIDEO_TEMPLATE_COVER", &cfg.Video.Template.Cover)
+	boolean("RADIO_VIDEO_TEMPLATE_SHOW_ARTIST", &cfg.Video.Template.ShowArtist)
+	boolean("RADIO_VIDEO_TEMPLATE_SHOW_TITLE", &cfg.Video.Template.ShowTitle)
+	boolean("RADIO_VIDEO_TEMPLATE_SHOW_PROGRESS", &cfg.Video.Template.ShowProgress)
+	boolean("RADIO_VIDEO_TEMPLATE_TRACK_COVER", &cfg.Video.Template.TrackCover)
+	boolean("RADIO_VIDEO_TEMPLATE_SHOW_PROGRESS_BAR", &cfg.Video.Template.ShowProgressBar)
 
 	str("RADIO_STREAM_VIDEO_BITRATE", &cfg.Stream.VideoBitrate)
 	str("RADIO_STREAM_AUDIO_BITRATE", &cfg.Stream.AudioBitrate)
@@ -374,8 +528,17 @@ func applyEnvOverrides(cfg *Config, lookup func(string) (string, bool)) error {
 	str("RADIO_KUMA_PUSH_URL", &cfg.UptimeKuma.PushURL)
 	dur("RADIO_KUMA_INTERVAL", &cfg.UptimeKuma.Interval)
 	dur("RADIO_KUMA_TIMEOUT", &cfg.UptimeKuma.Timeout)
+	dur("RADIO_KUMA_FALLBACK_ALERT_DELAY", &cfg.UptimeKuma.FallbackAlertDelay)
 
 	str("RADIO_HTTP_LISTEN", &cfg.HTTP.Listen)
+	boolean("RADIO_HTTP_ADMIN_ENABLED", &cfg.HTTP.AdminEnabled)
+	str("RADIO_HTTP_ADMIN_TOKEN", &cfg.HTTP.AdminToken)
+	str("RADIO_HTTP_ADMIN_HTTPS_ORIGIN", &cfg.HTTP.AdminHTTPSOrigin)
+	boolean("RADIO_HTTP_ADMIN_SETTINGS_WRITE", &cfg.HTTP.AdminSettingsWrite)
+	boolean("RADIO_HTTP_AUDIO_ENABLED", &cfg.HTTPAudio.Enabled)
+	str("RADIO_HTTP_AUDIO_LISTEN", &cfg.HTTPAudio.Listen)
+	str("RADIO_HTTP_AUDIO_PATH", &cfg.HTTPAudio.Path)
+	boolean("RADIO_HTTP_AUDIO_ALLOW_LAN", &cfg.HTTPAudio.AllowLAN)
 	str("RADIO_LOG_LEVEL", &cfg.Log.Level)
 
 	return firstErr
@@ -398,6 +561,15 @@ func (c *Config) normalizeAndValidate() error {
 	if c.Audio.Folder, err = absOrEmpty(c.Audio.Folder); err != nil {
 		return fmt.Errorf("audio.folder: %w", err)
 	}
+	if c.Audio.StateFile, err = absOrEmpty(c.Audio.StateFile); err != nil {
+		return fmt.Errorf("audio.state_file: %w", err)
+	}
+	if c.Audio.FallbackFile, err = absOrEmpty(c.Audio.FallbackFile); err != nil {
+		return fmt.Errorf("audio.fallback_file: %w", err)
+	}
+	if c.Video.FallbackImage, err = absOrEmpty(c.Video.FallbackImage); err != nil {
+		return fmt.Errorf("video.fallback_image: %w", err)
+	}
 	if c.Audio.Jingle, err = absOrEmpty(c.Audio.Jingle); err != nil {
 		return fmt.Errorf("audio.jingle: %w", err)
 	}
@@ -406,6 +578,9 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if c.Video.FontPath, err = absOrEmpty(c.Video.FontPath); err != nil {
 		return fmt.Errorf("video.font_path: %w", err)
+	}
+	if err := c.Video.Template.normalize(); err != nil {
+		return err
 	}
 	if c.Video.ShowNowPlaying {
 		if strings.TrimSpace(c.Video.NowPlayingFile) == "" {
@@ -420,19 +595,46 @@ func (c *Config) normalizeAndValidate() error {
 		}
 	}
 
+	if err := c.Audio.Processing.validate(); err != nil {
+		return err
+	}
+	if err := c.Audio.normalizeProgram(); err != nil {
+		return err
+	}
+	if c.Audio.StateFile != "" {
+		mediaPaths := []string{c.Audio.Folder, c.Audio.Jingle, c.Audio.FallbackFile, c.Video.Image, c.Video.FallbackImage, c.Video.FontPath,
+			c.Video.Template.Background, c.Video.Template.Logo, c.Video.Template.Cover}
+		mediaPaths = append(mediaPaths, c.Audio.Jingles...)
+		mediaPaths = append(mediaPaths, c.Audio.HourlyJingles...)
+		for _, folder := range c.Audio.Folders {
+			mediaPaths = append(mediaPaths, folder.Path)
+		}
+		for _, media := range mediaPaths {
+			if c.Audio.StateFile == media {
+				return fmt.Errorf("audio.state_file must be separate from media paths")
+			}
+		}
+		if c.Video.ShowNowPlaying && c.Audio.StateFile == c.Video.NowPlayingFile {
+			return fmt.Errorf("audio.state_file and video.now_playing_file must be separate")
+		}
+	}
+
 	// RTMP: either full_url or url+key.
 	hasFull := strings.TrimSpace(c.RTMP.FullURL) != ""
 	hasURL := strings.TrimSpace(c.RTMP.URL) != ""
 	hasKey := strings.TrimSpace(c.RTMP.Key) != ""
-	if hasFull {
-		if !strings.Contains(c.RTMP.FullURL, "://") {
-			return fmt.Errorf("rtmp.full_url must be a full rtmp:// URL")
-		}
-	} else {
-		if !hasURL || !hasKey {
+	if err := c.ValidateOutputs(); err != nil {
+		return err
+	}
+	if !c.RTMP.Disabled {
+		switch {
+		case hasFull:
+			if !strings.Contains(c.RTMP.FullURL, "://") {
+				return fmt.Errorf("rtmp.full_url must be a full rtmp:// URL")
+			}
+		case !hasURL || !hasKey:
 			return fmt.Errorf("rtmp: set either rtmp.full_url or both rtmp.url and rtmp.key")
-		}
-		if !strings.Contains(c.RTMP.URL, "://") {
+		case !strings.Contains(c.RTMP.URL, "://"):
 			return fmt.Errorf("rtmp.url must be a full rtmp:// URL")
 		}
 	}
@@ -469,7 +671,7 @@ func (c *Config) normalizeAndValidate() error {
 	if strings.TrimSpace(c.Video.NPColor) == "" {
 		return fmt.Errorf("video.np_color must not be empty")
 	}
-	if c.Video.FontPath != "" {
+	if !c.RTMP.Disabled && c.Video.FontPath != "" {
 		st, statErr := os.Stat(c.Video.FontPath)
 		if statErr != nil {
 			return fmt.Errorf("video.font_path %q is not readable: %w", c.Video.FontPath, statErr)
@@ -498,6 +700,9 @@ func (c *Config) normalizeAndValidate() error {
 		return fmt.Errorf("stream.keyframe_interval must be >= 1")
 	}
 
+	if c.UptimeKuma.FallbackAlertDelay < 0 {
+		return fmt.Errorf("uptime_kuma.fallback_alert_delay must be >= 0")
+	}
 	if c.UptimeKuma.Enabled {
 		if strings.TrimSpace(c.UptimeKuma.PushURL) == "" {
 			return fmt.Errorf("uptime_kuma.push_url must be set when uptime_kuma.enabled is true")
@@ -512,6 +717,10 @@ func (c *Config) normalizeAndValidate() error {
 
 	if strings.TrimSpace(c.HTTP.Listen) == "" {
 		return fmt.Errorf("http.listen must not be empty")
+	}
+
+	if err := c.HTTP.ValidateAdmin(c.Audio.StateFile); err != nil {
+		return err
 	}
 
 	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
@@ -554,73 +763,79 @@ func normalizeExtensions(in []string) []string {
 
 // OutputURL returns the final RTMP URL (with the real stream key) to pass to FFmpeg.
 func (c *Config) OutputURL() string {
+	if c.RTMP.Disabled {
+		return ""
+	}
 	if strings.TrimSpace(c.RTMP.FullURL) != "" {
 		return c.RTMP.FullURL
 	}
 	return strings.TrimRight(c.RTMP.URL, "/") + "/" + c.RTMP.Key
 }
 
-// MaskSecret masks a secret keeping only its first four characters.
-func MaskSecret(s string) string {
-	if s == "" {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= 4 {
-		return "***"
-	}
-	return string(r[:4]) + "***"
-}
+// Redact removes configured destination URLs and known credential forms from
+// diagnostics. FFmpeg can print a playpath, userinfo, or query value on its own.
+func (c *Config) Redact(s string) string { return c.Redactor()(s) }
 
-// MaskedOutputURL returns the RTMP URL with the secret part masked.
-func (c *Config) MaskedOutputURL() string {
-	if strings.TrimSpace(c.RTMP.FullURL) != "" {
-		full := c.RTMP.FullURL
-		schemeEnd := strings.Index(full, "://")
-		if schemeEnd < 0 {
-			return MaskSecret(full)
-		}
-		hostStart := schemeEnd + 3
-		pathStart := strings.Index(full[hostStart:], "/")
-		if pathStart < 0 {
-			return full
-		}
-		cut := hostStart + pathStart + 1
-		return full[:cut] + MaskSecret(full[cut:])
-	}
-	return strings.TrimRight(c.RTMP.URL, "/") + "/" + MaskSecret(c.RTMP.Key)
-}
+var diagnosticURL = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s<>"']+`)
 
-// Redact replaces any occurrence of the stream secret in s with its masked form.
-func (c *Config) Redact(s string) string {
-	type pair struct{ secret, masked string }
-	var pairs []pair
-	add := func(secret, masked string) {
-		if secret == "" || secret == masked {
+// Redactor compiles the startup configuration's secret filter for repeated use.
+func (c *Config) Redactor() func(string) string {
+	var secrets []string
+	add := func(value string) {
+		if value != "" {
+			secrets = append(secrets, value)
+			if decoded, err := url.PathUnescape(value); err == nil && decoded != value {
+				secrets = append(secrets, decoded)
+			}
+		}
+	}
+	addURL := func(raw string, secretPath bool) {
+		add(raw)
+		u, err := url.Parse(raw)
+		if err != nil {
 			return
 		}
-		pairs = append(pairs, pair{secret, masked})
-	}
-	if strings.TrimSpace(c.RTMP.FullURL) != "" {
-		full := c.RTMP.FullURL
-		add(full, c.MaskedOutputURL())
-		if i := strings.LastIndex(full, "/"); i >= 0 && i+1 < len(full) {
-			tail := full[i+1:]
-			add(tail, MaskSecret(tail))
+		if u.User != nil {
+			add(u.User.String())
+			add(u.User.Username())
+			pass, _ := u.User.Password()
+			add(pass)
 		}
-	} else {
-		add(c.RTMP.Key, MaskSecret(c.RTMP.Key))
-		add(c.OutputURL(), c.MaskedOutputURL())
+		for _, values := range u.Query() {
+			for _, value := range values {
+				add(value)
+				add(url.QueryEscape(value))
+			}
+		}
+		if secretPath {
+			// With a full URL the application/key boundary is unknown.
+			// Cover path components as well as the full configured address.
+			for _, part := range strings.Split(u.EscapedPath(), "/") {
+				add(part)
+			}
+		}
 	}
-	if len(pairs) == 0 {
-		return s
+	addURL(c.RTMP.FullURL, true)
+	if !c.RTMP.Disabled {
+		addURL(c.OutputURL(), false)
 	}
-	sort.SliceStable(pairs, func(i, j int) bool { return len(pairs[i].secret) > len(pairs[j].secret) })
-	rules := make([]string, 0, len(pairs)*2)
-	for _, p := range pairs {
-		rules = append(rules, p.secret, p.masked)
+	addURL(c.RTMP.URL, false)
+	add(c.RTMP.Key)
+	add(url.PathEscape(c.RTMP.Key))
+	addURL(c.UptimeKuma.PushURL, true)
+	add(c.HTTP.AdminToken)
+	if c.HTTP.AdminToken != "" {
+		add(base64.StdEncoding.EncodeToString([]byte(AdminUser + ":" + c.HTTP.AdminToken)))
 	}
-	return strings.NewReplacer(rules...).Replace(s)
+	sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	rules := make([]string, 0, len(secrets)*2)
+	for _, secret := range secrets {
+		rules = append(rules, secret, "[redacted]")
+	}
+	replacer := strings.NewReplacer(rules...)
+	return func(s string) string {
+		return replacer.Replace(diagnosticURL.ReplaceAllString(s, "[redacted]"))
+	}
 }
 
 // GOP returns the keyframe interval in frames: fps * keyframe_interval.

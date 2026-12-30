@@ -1,0 +1,32 @@
+[Unit]
+Description=Foldercast radio
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=foldercast
+Group=foldercast
+WorkingDirectory=/var/lib/foldercast
+StateDirectory=foldercast
+StateDirectoryMode=0700
+EnvironmentFile=/etc/foldercast/foldercast.env
+ExecStart=/opt/foldercast/current/active/folder-radio -config /etc/foldercast/config.yaml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

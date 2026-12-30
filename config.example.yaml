@@ -2,6 +2,7 @@
 # Все поля, кроме rtmp (url+key или full_url), имеют значения по умолчанию.
 
 rtmp:
+  disabled: false           # true + http_audio.enabled: только MP3; удалите url/key/full_url
   url: "rtmp://<адрес-сервера-из-студии>/live_push"   # адрес сервера из Студии Rutube (копируется как есть); к нему добавится «/» + key
   key: "${RUTUBE_STREAM_KEY}"           # ключ потока; поддерживается подстановка из env
   # Альтернатива: rtmp.full_url — одна строка целиком (некоторые ключи содержат слэши).
@@ -9,32 +10,65 @@ rtmp:
   # full_url: "rtmp://<адрес-сервера-из-студии>/live_push/<ключ>"
 
 audio:
-  folder: "/home/dietpi/folder-radio/music" # папка с mp3/flac/ogg/wav/m4a; пусто => режим заглушки
-  jingle: ""                # путь к джинглу; пусто => без джингла
+  folder: "/home/dietpi/folder-radio/music" # необязательная основная папка; имя в расписании — legacy
+  state_file: "player_state.json" # отдельный локальный файл; "" отключает сохранение
+  fallback_file: ""         # локальное аудио в цикле; пусто или ошибка => тишина
+  processing:              # только треки и джинглы; 0 выключает соответствующий эффект
+    normalize_lufs: 0      # целевой LUFS (-30..-5); например -16
+    limiter_dbfs: 0        # потолок PCM (-12..-1 dBFS); например -2
+    fade_duration: 0s      # фейд на каждом краю (1..100ms), без наложения
+  jingle: ""                # необязательный первый джингл в списке по счётчику
   jingle_every_n_tracks: 3  # вставлять джингл после каждых N треков (0 => выключено)
-  rescan_interval: 60s      # период пересканирования папки
+  rescan_interval: 60s      # период пересканирования папок
   extensions: [".mp3", ".flac", ".ogg", ".wav", ".m4a"]
   recursive: false          # false => только файлы в самой папке; true => рекурсивно по подпапкам
-  shuffle: false            # перемешивать плейлист
+  shuffle: false            # перемешивать плейлист, если rotation не задана
+  # folders:               # дополнительные папки; корни не должны пересекаться
+  #   day: {path: "./media/day", weight: 3}
+  #   night: {path: "./media/night"}
+  # timezone: "Europe/Moscow" # по умолчанию UTC
+  # rotation: weighted      # sequential | random | weighted
+  # track_repeat_gap: 3     # не повторять среди последних N треков, если есть выбор
+  # artist_repeat_gap: 2
+  # schedule:
+  #   - days: [mon, tue, wed, thu, fri]
+  #     start: "22:00"
+  #     end: "06:00"        # до утра следующего дня
+  #     priority: 10
+  #     folders: [night]    # без списка — все папки, включая legacy
+  #     rotation: random    # без переопределения — общая ротация
+  # jingles: ["./ids/id-1.wav", "./ids/id-2.wav"]
+  # hourly_jingles: ["./ids/hour-1.wav", "./ids/hour-2.wav"]
 
 video:
   image: "/home/dietpi/folder-radio/cover.jpg" # картинка для видео потока; пусто => режим заглушки
+  fallback_image: ""        # при потере основной картинки; пусто или ошибка => карточка SMPTE
   width: 1280
   height: 720
   fps: 30
-  show_now_playing: true              # выключить => ни файла, ни drawtext не создаются
-  now_playing_file: "/home/dietpi/folder-radio/now_playing.txt" # путь, по которому ffmpeg читает текст
+  show_now_playing: true              # файл и обычная строка; поля шаблона управляются отдельно
+  now_playing_file: "now_playing.txt" # копия для оператора; в systemd — /var/lib/foldercast/now_playing.txt
   np_format: "{artist} — {title}"     # плейсхолдеры: {artist}, {title}, {filename}
   np_position: "bottom-left"          # top-left | top-right | bottom-left | bottom-right
   np_margin: 40
   np_font_size: 32
   np_color: "white"
   font_path: ""             # пусто => вшитый шрифт; заполнено => внешний TTF (обязан существовать)
+  template:
+    enabled: false          # без шаблона остаётся обычное оформление
+    background: ""         # локальный фон вместо video.image; пусто => video.image
+    logo: ""               # локальный PNG/JPEG, правый верхний угол
+    cover: ""              # локальная запасная PNG/JPEG-обложка слева
+    track_cover: false     # брать PNG/JPEG из тегов; при отсутствии использовать cover
+    show_artist: false
+    show_title: false
+    show_progress: false   # прошедшее время трека MM:SS
+    show_progress_bar: false # шкала внизу; скрыта, если длительность неизвестна
 
 stream:
   video_bitrate: 4000k
   audio_bitrate: 128k
-  audio_sample_rate: 44100
+  audio_sample_rate: 44100   # выходной AAC; внутренний PCM всегда 44100 Гц
   preset: veryfast          # для слабых SBC можно ultrafast
   reconnect_delay: 5s       # стартовая пауза перед переподключением
   keyframe_interval: 1      # сек, обязательно для Rutube
@@ -44,9 +78,20 @@ uptime_kuma:
   push_url: ""        # полный push-URL из монитора Uptime Kuma
   interval: 60s       # период пуша
   timeout: 5s         # таймаут HTTP-запроса
+  fallback_alert_delay: 0s   # 0: заглушка остаётся up; например 5m: down после 5 мин
 
 http:
-  listen: ":8080"     # служебный HTTP: /healthz, /status
+  listen: "127.0.0.1:8080"  # служебный HTTP: /healthz, /status
+  admin_enabled: false     # true: /admin/ и /api/admin/, только числовой loopback и непустой audio.state_file
+  admin_settings_write: false  # true: разрешить безопасные частичные правки этого YAML (Linux)
+  admin_https_origin: ""  # точный HTTPS origin частного прокси (см. README), слушатель остаётся loopback
+  # Пароль пользователя operator задаётся только через RADIO_HTTP_ADMIN_TOKEN (32–128 URL-safe символов).
+
+http_audio:
+  enabled: false
+  listen: "127.0.0.1:8090" # отдельный от служебного HTTP порт
+  path: "/radio.mp3"       # прямой эфир MP3; без управления, входа и TLS
+  allow_lan: false         # true: можно указать конкретный частный IP; без wildcard
 
 # Необязательное расширение: уровень логирования (debug | info | warn | error)
 log:

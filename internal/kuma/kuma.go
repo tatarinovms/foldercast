@@ -38,9 +38,14 @@ func New(pushURL string, interval, timeout time.Duration, state StateFunc, logge
 		pushURL:  pushURL,
 		interval: interval,
 		timeout:  timeout,
-		client:   &http.Client{Timeout: timeout},
-		logger:   logger,
-		state:    state,
+		client: &http.Client{
+			Timeout: timeout,
+			// The push URL contains a secret. Do not send it as a Referer
+			// or follow a destination selected by a redirect response.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		logger: logger,
+		state:  state,
 	}
 }
 
@@ -49,7 +54,7 @@ func New(pushURL string, interval, timeout time.Duration, state StateFunc, logge
 func BuildURL(pushURL, status, msg string, pingMs int64) (string, error) {
 	u, err := url.Parse(pushURL)
 	if err != nil {
-		return "", err
+		return "", errors.New("invalid push_url") // url.Parse errors can contain the token
 	}
 	if u.Scheme == "" || u.Host == "" {
 		return "", errors.New("push_url must be an absolute http(s) URL")
@@ -91,7 +96,7 @@ func (p *Pusher) push(ctx context.Context) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
 	if err != nil {
-		p.logger.Warn("kuma: cannot build request", "error", scrubURLError(err))
+		p.logger.Warn("kuma: cannot build request")
 		return
 	}
 	started := time.Now()
@@ -99,14 +104,16 @@ func (p *Pusher) push(ctx context.Context) {
 	elapsed := time.Since(started)
 	if err != nil {
 		if ctx.Err() == nil {
-			p.logger.Warn("kuma: push failed", "error", scrubURLError(err))
+			// Nested HTTP/redirect errors can include the token even after
+			// removing the outer url.Error URL. Don't log the error text.
+			p.logger.Warn("kuma: push failed", "timeout", reqCtx.Err() == context.DeadlineExceeded)
 		}
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	p.lastPingMs = elapsed.Milliseconds()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		p.logger.Warn("kuma: push returned HTTP error", "status", resp.StatusCode)
 		return
 	}
@@ -122,12 +129,3 @@ func (p *Pusher) push(ctx context.Context) {
 
 // LastPingMs returns the duration of the last push request in milliseconds.
 func (p *Pusher) LastPingMs() int64 { return p.lastPingMs }
-
-func scrubURLError(err error) error {
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		// url.Error contains the full URL including the push token; drop it.
-		return ue.Err
-	}
-	return err
-}

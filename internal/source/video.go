@@ -92,6 +92,14 @@ type ImageVideo struct {
 	Margin             int
 	FontSize           int
 	FontColor          string
+	Template           TemplateText
+}
+
+// TemplateText holds private, atomically replaced text files. Values are
+// never interpolated into the graph itself.
+type TemplateText struct {
+	Artist, Title, Progress string
+	ProgressBar             bool
 }
 
 // DrawtextEnabled reports whether the now-playing drawtext filter is included.
@@ -110,8 +118,15 @@ func (v ImageVideo) Filter() string {
 		fmt.Sprintf("fps=%d", v.FPS),
 		"format=yuv420p",
 	}
-	if v.DrawtextEnabled() {
+	barGap := 0
+	if v.Template.ProgressBar {
+		barGap = max(2, v.Height/30) + max(1, min(v.Width, v.Height)/20)
+	}
+	if v.DrawtextEnabled() && v.Template.Artist == "" && v.Template.Title == "" {
 		x, y := positionExpr(v.Position, v.Margin)
+		if barGap > 0 && strings.HasPrefix(y, "h-th-") {
+			y += "-" + strconv.Itoa(barGap+12)
+		}
 		filters = append(filters, Drawtext{
 			FontFile:   v.FontFile,
 			TextFile:   v.NowPlayingFile,
@@ -124,6 +139,27 @@ func (v ImageVideo) Filter() string {
 			XExpr:      x,
 			YExpr:      y,
 		}.String())
+	}
+	if v.FontFile != "" {
+		margin := max(1, min(v.Width, v.Height)/20)
+		font := max(1, min(v.FontSize, v.Height/10))
+		line := func(file string, x, y string) {
+			if file != "" {
+				filters = append(filters, Drawtext{
+					FontFile: v.FontFile, TextFile: file, Reload: true, FontSize: font,
+					FontColor: v.FontColor, Box: true, BoxColor: "black@0.55",
+					BoxBorderW: max(1, font/6), XExpr: x, YExpr: y,
+				}.String())
+			}
+		}
+		titleY := fmt.Sprintf("h-%d", font+margin+barGap)
+		artistY := titleY
+		if v.Template.Title != "" {
+			artistY = fmt.Sprintf("h-%d", 2*font+2*margin+barGap)
+		}
+		line(v.Template.Artist, strconv.Itoa(margin), artistY)
+		line(v.Template.Title, strconv.Itoa(margin), titleY)
+		line(v.Template.Progress, "(w-tw)/2", strconv.Itoa(margin))
 	}
 	return strings.Join(filters, ",")
 }

@@ -19,17 +19,16 @@ import (
 	"folder-radio/assets"
 	"folder-radio/internal/api"
 	"folder-radio/internal/config"
+	"folder-radio/internal/fanout"
 	"folder-radio/internal/kuma"
 	"folder-radio/internal/library"
 	"folder-radio/internal/nowplaying"
 	"folder-radio/internal/player"
+	"folder-radio/internal/source"
 	"folder-radio/internal/streamer"
 )
 
 const (
-	// progressTimeout is the watchdog threshold: if FFmpeg reports no progress
-	// for this long the stream is considered dead and the process is killed.
-	progressTimeout = 15 * time.Second
 	// gracefulTimeout is how long FFmpeg gets to exit after SIGINT.
 	gracefulTimeout = 10 * time.Second
 	// maxBackoff caps the exponential reconnect delay.
@@ -44,66 +43,147 @@ const (
 
 // App wires all components together and supervises the streaming pipeline.
 type App struct {
-	cfg     *config.Config
-	log     *slog.Logger
-	lib     *library.Library
-	pl      *player.Player
-	runner  *streamer.Runner
-	np      *nowplaying.Writer
-	font    string
-	fontTmp string
+	cfg              *config.Config
+	settings         *config.SettingsStore
+	log              *slog.Logger
+	lib              *library.Library
+	pl               *player.Player
+	runner           *streamer.Runner
+	font             string
+	overlay          string
+	workDir          string
+	art              *artwork
+	audio            *audioOutput
+	templateText     source.TemplateText
+	templateProgress *nowplaying.Writer
+	loadTrackArtwork trackArtworkLoader
 
-	outputURL  string
-	imageProbe func(path string) error
-	kuma       *kuma.Pusher
+	outputURL string
+	kuma      *kuma.Pusher
 
-	mode         atomic.Value // string: config.ModeNormal | config.ModeFallback
-	ffmpegActive atomic.Bool
-	imageOK      atomic.Bool
-	restarts     atomic.Int64
+	stateMu       sync.Mutex
+	mode          string // reported content mode, independent of the video pipeline
+	fallbackSince time.Time
+	session       *streamer.Session
+	lastError     string // stable diagnostic code; no FFmpeg text or URLs
+	imageOK       atomic.Bool
+	restarts      atomic.Int64
+	startedAt     time.Time
+	redact        func(string) string
 
-	rescanCh chan struct{}
+	rescanMu      sync.Mutex
+	rescanRequest chan struct{}
+	rescanPending atomic.Bool
+	scanFailed    atomic.Bool
+
+	catalogMu sync.Mutex
+	catalog   catalogSnapshot
 
 	// rescan/startup loop state (owned by the rescan goroutine after startup)
-	lastImageErr string
-	lastScanErr  string
+	lastImageErr    string
+	lastFallbackErr string
+	lastTemplateErr string
+	lastScanErr     string
 }
 
 // newApp validates runtime prerequisites and constructs the application.
-func newApp(cfg *config.Config, log *slog.Logger) (*App, error) {
+func newApp(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error) {
+	return newAppWithClock(ctx, cfg, log, nil)
+}
+
+func newAppWithClock(ctx context.Context, cfg *config.Config, log *slog.Logger, clock func() time.Time) (*App, error) {
+	if err := cfg.ValidateOutputs(); err != nil {
+		return nil, err
+	}
+	if err := cfg.HTTP.ValidateAdmin(cfg.Audio.StateFile); err != nil {
+		return nil, err
+	}
+	redact := cfg.Redactor()
 	ffmpegPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		return nil, fmt.Errorf("ffmpeg not found in PATH (install it first: on DietPi run 'sudo dietpi-software install 118' or 'sudo apt install -y ffmpeg'): %w", err)
 	}
 
-	var probe library.ProbeFunc
-	var imageProbe func(string) error
-	if ffprobePath, lookErr := exec.LookPath("ffprobe"); lookErr == nil {
-		baseProbe := library.FFprobeProber(ffprobePath, probeTimeout)
-		probe = func(path string, _ int64, _ time.Time) error { return baseProbe(path) }
-		imageProbe = library.FFprobeImageProber(ffprobePath, probeTimeout)
+	var probe library.ContextProbeFunc
+	ffprobePath, lookErr := exec.LookPath("ffprobe")
+	if lookErr == nil {
+		probe = library.FFprobeContextProber(ffprobePath, probeTimeout)
 	} else {
+		ffprobePath = ""
 		log.Warn("ffprobe not found in PATH: broken audio files are only checked for non-zero size")
 	}
 
-	fontPath, fontTmp, err := resolveFont(cfg.Video.FontPath)
+	workDir, err := os.MkdirTemp("", "foldercast-*")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create private artwork directory: %w", err)
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
+	var fontPath string
+	var art *artwork
+	if !cfg.RTMP.Disabled {
+		fontPath, err = resolveFont(cfg.Video.FontPath, workDir)
+		if err != nil {
+			return nil, err
+		}
+		art, err = newArtwork(ctx, workDir, cfg, ffmpegPath, fontPath)
+		if err != nil {
+			return nil, err
+		}
+		if art.cardTextErr != nil {
+			log.Warn("cannot render test card labels; using bare bars", "error", cfg.Redact(art.cardTextErr.Error()))
+		}
 	}
 
-	var npWriter *nowplaying.Writer
+	var npWriter, overlay *nowplaying.Writer
 	if cfg.Video.ShowNowPlaying && cfg.Video.NowPlayingFile != "" {
 		npWriter = nowplaying.NewWriter(cfg.Video.NowPlayingFile)
+		// The public text file may share a mount with the music library.
+		// Losing it must not make drawtext fail the whole encoder session.
+		if art != nil {
+			overlay = nowplaying.NewWriter(filepath.Join(workDir, "now-playing.txt"))
+			if err := overlay.Clear(); err != nil {
+				return nil, fmt.Errorf("initialize private now-playing text: %w", err)
+			}
+		}
 	}
 
-	lib := library.New(cfg.Audio.Folder, library.Options{
-		Extensions: cfg.Audio.Extensions,
-		Recursive:  cfg.Audio.Recursive,
-		Shuffle:    cfg.Audio.Shuffle,
-		Probe:      probe,
+	var artist, title, progress *nowplaying.Writer
+	if art != nil && cfg.Video.Template.Enabled {
+		artist, title, progress, err = templateWriters(workDir, cfg.Video.Template)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	folders := make(map[string]string, len(cfg.Audio.Folders))
+	weights := make(map[string]int, len(cfg.Audio.Folders))
+	for name, folder := range cfg.Audio.Folders {
+		folders[name], weights[name] = folder.Path, folder.Weight
+	}
+	var readArtist func(string) string
+	if cfg.Audio.ArtistRepeatGap > 0 {
+		readArtist = func(path string) string {
+			meta, _ := nowplaying.ReadMeta(path)
+			return meta.Artist
+		}
+	}
+	lib := library.NewFolders(cfg.Audio.Folder, folders, library.Options{
+		Extensions:   cfg.Audio.Extensions,
+		Recursive:    cfg.Audio.Recursive,
+		Shuffle:      cfg.Audio.Shuffle,
+		ProbeContext: probe,
+		ReadArtist:   readArtist,
 	})
 
-	diff, scanErr := lib.Rescan()
+	diff, scanErr := lib.RescanContext(ctx)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	initialScanErr := ""
 	if scanErr != nil {
 		// Remember the error so the periodic rescan does not repeat the same
@@ -111,12 +191,12 @@ func newApp(cfg *config.Config, log *slog.Logger) (*App, error) {
 		initialScanErr = scanErr.Error()
 	}
 	switch {
-	case cfg.Audio.Folder == "":
-		log.Info("audio.folder is not set: fallback mode will be used")
+	case cfg.Audio.Folder == "" && len(folders) == 0:
+		log.Info("no audio folders configured: fallback mode will be used")
 	case scanErr != nil:
-		log.Error("music folder scan failed: falling back to fallback mode", "folder", cfg.Audio.Folder, "error", scanErr)
+		log.Error("music library scan failed: falling back to fallback mode", "error", scanErr)
 	default:
-		log.Info("music folder scanned", "folder", cfg.Audio.Folder, "tracks", lib.Size(),
+		log.Info("music library scanned", "tracks", lib.Size(),
 			"recursive", cfg.Audio.Recursive, "shuffle", cfg.Audio.Shuffle,
 			"rescan_interval", cfg.Audio.RescanInterval.Duration().String())
 		if !cfg.Audio.Recursive {
@@ -129,47 +209,80 @@ func newApp(cfg *config.Config, log *slog.Logger) (*App, error) {
 
 	resolver := nowplaying.NewResolver(cfg.Video.NPFormat, log)
 	pl := player.New(lib, player.Options{
-		FFmpeg:       ffmpegPath,
-		Jingle:       cfg.Audio.Jingle,
-		JingleEveryN: cfg.Audio.JingleEveryNTracks,
-		NowPlaying:   npWriter,
-		Resolver:     resolver,
-		Logger:       log,
+		FFmpeg:        ffmpegPath,
+		Jingle:        cfg.Audio.Jingle,
+		JingleEveryN:  cfg.Audio.JingleEveryNTracks,
+		NowPlaying:    npWriter,
+		Overlay:       overlay,
+		ArtistOverlay: artist,
+		TitleOverlay:  title,
+		Resolver:      resolver,
+		Logger:        log,
+		Redact:        redact,
+		StateFile:     cfg.Audio.StateFile,
+		FallbackFile:  cfg.Audio.FallbackFile,
+		Processing:    cfg.Audio.Processing,
+		Now:           clock,
+		Programming: player.Programming{
+			Choose:          cfg.Audio.ProgramAt,
+			Location:        cfg.Audio.ScheduleLocation(),
+			Weights:         weights,
+			TrackRepeatGap:  cfg.Audio.TrackRepeatGap,
+			ArtistRepeatGap: cfg.Audio.ArtistRepeatGap,
+			Jingles:         cfg.Audio.Jingles,
+			HourlyJingles:   cfg.Audio.HourlyJingles,
+		},
 	})
 
 	if cfg.Audio.Jingle != "" && cfg.Audio.JingleEveryNTracks > 0 {
-		if err := checkUsableFile(cfg.Audio.Jingle); err != nil {
+		if f, err := source.OpenLocalMedia(cfg.Audio.Jingle); err != nil {
 			log.Warn("audio.jingle is not usable at startup: jingles will be skipped", "path", cfg.Audio.Jingle, "error", err)
+		} else {
+			_ = f.Close()
 		}
 	}
 
 	runner := &streamer.Runner{
 		FFmpegPath:      ffmpegPath,
 		Logger:          log,
-		Redact:          cfg.Redact,
-		ProgressTimeout: progressTimeout,
+		Redact:          redact,
 		GracefulTimeout: gracefulTimeout,
 	}
 
 	a := &App{
-		cfg:         cfg,
-		log:         log,
-		lib:         lib,
-		pl:          pl,
-		runner:      runner,
-		np:          npWriter,
-		font:        fontPath,
-		fontTmp:     fontTmp,
-		outputURL:   cfg.OutputURL(),
-		imageProbe:  imageProbe,
-		rescanCh:    make(chan struct{}, 1),
-		lastScanErr: initialScanErr,
+		cfg:     cfg,
+		log:     log,
+		lib:     lib,
+		pl:      pl,
+		runner:  runner,
+		font:    fontPath,
+		overlay: overlay.Path(),
+		workDir: workDir,
+		art:     art,
+		templateText: source.TemplateText{Artist: artist.Path(), Title: title.Path(), Progress: progress.Path(),
+			ProgressBar: cfg.Video.Template.Enabled && cfg.Video.Template.ShowProgressBar},
+		templateProgress: progress,
+		outputURL:        cfg.OutputURL(),
+		lastScanErr:      initialScanErr,
+		redact:           redact,
+		startedAt:        time.Now(),
+		rescanRequest:    make(chan struct{}, 1),
 	}
-	a.mode.Store(config.ModeFallback)
+	if art != nil && cfg.Video.Template.PlaybackArtwork() {
+		a.loadTrackArtwork = newTrackArtworkLoader(cfg.Video.Template, art, ffprobePath)
+	}
+	if cfg.HTTPAudio.Enabled {
+		a.audio = &audioOutput{pcm: fanout.New(2, 32), mp3: fanout.New(32, 32)}
+	}
+	a.scanFailed.Store(scanErr != nil)
+	a.mode = config.ModeFallback
 
 	// Initial image validation (falls back instead of failing if unusable).
-	a.refreshImage()
-	if cfg.Video.Image == "" {
+	a.refreshImage(ctx)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if art != nil && cfg.Video.PrimaryImage() == "" {
 		log.Info("video.image is not set: fallback mode will be used")
 	}
 
@@ -181,96 +294,118 @@ func newApp(cfg *config.Config, log *slog.Logger) (*App, error) {
 			log)
 	}
 
-	mode := a.currentMode()
-	log.Info("initial stream mode", "mode", mode, "playlist_size", lib.Size(), "image_ok", a.imageOK.Load())
+	if (cfg.RTMP.Disabled || a.imageOK.Load()) && lib.Size() > 0 {
+		a.mode = config.ModeNormal
+	}
+	log.Info("initial stream mode", "mode", a.mode, "playlist_size", lib.Size(), "image_ok", a.imageOK.Load())
+	ready = true
 	return a, nil
 }
 
-// resolveFont returns the font file to use for drawtext. An explicitly
-// configured font_path wins; otherwise the embedded DejaVu Sans is extracted
-// to $TMPDIR/folder-radio-dejavu.ttf (FFmpeg needs a real file on disk).
-func resolveFont(configured string) (fontPath, tempPath string, err error) {
+// FFmpeg needs the font on disk; extract the embedded font into the private
+// working directory unless an operator-supplied path is configured.
+func resolveFont(configured, dir string) (string, error) {
 	if configured != "" {
-		return configured, "", nil
+		return configured, nil
 	}
-	p := filepath.Join(os.TempDir(), embeddedFontName)
-	if err := os.WriteFile(p, assets.DejaVuSansTTF, 0o644); err != nil {
-		return "", "", fmt.Errorf("extract embedded font to %s: %w", p, err)
+	p := filepath.Join(dir, embeddedFontName)
+	if err := os.WriteFile(p, assets.DejaVuSansTTF, 0o600); err != nil {
+		return "", fmt.Errorf("extract embedded font: %w", err)
 	}
-	return p, p, nil
+	return p, nil
 }
 
-func checkUsableFile(path string) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if st.IsDir() {
-		return errors.New("is a directory")
-	}
-	if st.Size() <= 0 {
-		return errors.New("file is empty")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return f.Close()
-}
-
-// Close removes temporary files (the extracted embedded font).
+// Close removes the private artwork and embedded font after the workers exit.
 func (a *App) Close() {
-	if a.fontTmp != "" {
-		if err := os.Remove(a.fontTmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			a.log.Warn("cannot remove temporary font", "path", a.fontTmp, "error", err)
+	if a.workDir != "" {
+		if err := os.RemoveAll(a.workDir); err != nil {
+			a.log.Warn("cannot remove temporary artwork directory", "error", err)
 		}
 	}
 }
 
-func (a *App) currentMode() string {
-	if a.imageOK.Load() && a.lib.Size() > 0 {
-		return config.ModeNormal
-	}
-	return config.ModeFallback
-}
-
-func (a *App) modeString() string {
-	if v, ok := a.mode.Load().(string); ok && v != "" {
-		return v
-	}
-	return config.ModeFallback
-}
-
 func (a *App) setMode(mode string) {
-	prev := a.modeString()
-	if prev == mode {
-		return
+	a.stateMu.Lock()
+	prev := a.mode
+	a.mode = mode
+	if mode != config.ModeFallback {
+		a.fallbackSince = time.Time{}
+	} else if a.fallbackSince.IsZero() {
+		a.fallbackSince = time.Now()
 	}
-	a.mode.Store(mode)
-	a.log.Info("stream mode changed", "from", prev, "to", mode, "playlist_size", a.lib.Size())
+	a.stateMu.Unlock()
+	if prev != mode {
+		a.log.Info("stream mode changed", "from", prev, "to", mode, "playlist_size", a.lib.Size())
+	}
 }
 
-// Healthy is used by /healthz: the service is healthy when FFmpeg is active.
-func (a *App) Healthy() bool { return a.ffmpegActive.Load() }
+type streamState struct {
+	mode, lastError             string
+	fallbackSince, lastProgress time.Time
+	active, healthy             bool
+}
+
+func (a *App) streamState() streamState {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	st := streamState{mode: a.mode, lastError: a.lastError, fallbackSince: a.fallbackSince}
+	if s := a.session; s != nil {
+		select {
+		case <-s.Done():
+		default:
+			st.active = true
+			st.lastProgress, st.healthy = s.OutputHealth()
+		}
+	}
+	if a.cfg.RTMP.Disabled && (a.audio == nil || !a.audio.listening.Load()) {
+		st.healthy = false
+		st.lastError = audioListenerUnavailable
+	}
+	return st
+}
+
+// Healthy requires advancing FFmpeg output and, in MP3-only mode, a live listener.
+func (a *App) Healthy() bool { return a.streamState().healthy }
 
 // Status builds the /status JSON document.
 func (a *App) Status() api.Status {
+	s := a.streamState()
 	st := api.Status{
-		Version:        version,
-		Mode:           a.modeString(),
+		Version:        a.safeText(version),
+		Mode:           s.mode,
 		PlaylistSize:   a.lib.Size(),
 		FFmpegRestarts: a.restarts.Load(),
-		FFmpegActive:   a.ffmpegActive.Load(),
+		FFmpegActive:   s.active,
+		StreamState:    "reconnecting",
+		LastError:      s.lastError,
+	}
+	switch {
+	case s.healthy && s.mode == config.ModeNormal:
+		st.StreamState = "streaming"
+		st.LastError = ""
+	case s.healthy:
+		st.StreamState = "fallback"
+		st.LastError = ""
+	case s.lastError == audioListenerUnavailable:
+		st.StreamState = "error"
+	case s.active && !s.lastProgress.IsZero():
+		st.StreamState = "error"
+		st.LastError = "ffmpeg_stalled"
+	case !s.active && s.lastError == "ffmpeg_start_failed":
+		st.StreamState = "error"
+	}
+	if !s.lastProgress.IsZero() {
+		st.LastProgressAt = s.lastProgress.UTC().Format(time.RFC3339Nano)
 	}
 	if t := a.lib.LastRescan(); !t.IsZero() {
 		st.LastRescan = t.UTC().Format(time.RFC3339)
 	}
 	if st.Mode == config.ModeNormal {
 		ps := a.pl.State()
-		st.CurrentTrack = ps.TrackRel
+		st.CurrentTrack = a.safeText(ps.TrackRel)
 		st.Jingle = ps.Jingle
 		st.PositionSeconds = math.Round(ps.PositionSeconds*1000) / 1000
-		st.NowPlaying = ps.Title
+		st.NowPlaying = a.safeText(ps.Title)
 		st.NowPlayingSource = ps.Source
 	}
 	return st
@@ -278,74 +413,56 @@ func (a *App) Status() api.Status {
 
 // kumaState reports the status pushed to Uptime Kuma.
 func (a *App) kumaState() (status, msg string) {
-	if !a.ffmpegActive.Load() {
+	s := a.streamState()
+	if s.lastError == audioListenerUnavailable {
+		return "down", audioListenerUnavailable
+	}
+	if !s.healthy {
 		return "down", "ffmpeg_restart_failed"
 	}
-	if a.modeString() == config.ModeFallback {
+	if s.mode == config.ModeFallback {
+		delay := a.cfg.UptimeKuma.FallbackAlertDelay.Duration()
+		if delay > 0 && !s.fallbackSince.IsZero() && time.Since(s.fallbackSince) >= delay {
+			return "down", "fallback"
+		}
 		return "up", "fallback"
 	}
 	return "up", "streaming"
 }
 
-// checkImage validates the configured image file (exists, non-empty, readable
-// and, when ffprobe is available, contains a video stream).
-func (a *App) checkImage() (bool, error) {
-	path := a.cfg.Video.Image
-	if path == "" {
-		return false, nil
-	}
-	if err := checkUsableFile(path); err != nil {
-		return false, err
-	}
-	if a.imageProbe != nil {
-		if err := a.imageProbe(path); err != nil {
-			return false, err
-		}
-	}
-	return true, nil
-}
-
-// refreshImage re-validates the image and logs state transitions. It reports
-// whether the validity changed.
-func (a *App) refreshImage() bool {
-	if a.cfg.Video.Image == "" {
-		return a.imageOK.Swap(false)
-	}
-	ok, err := a.checkImage()
-	prev := a.imageOK.Swap(ok)
-	errText := ""
-	if err != nil {
-		errText = err.Error()
-	}
-	if ok != prev || (!ok && errText != a.lastImageErr) {
-		if ok {
-			a.log.Info("video image is usable", "path", a.cfg.Video.Image)
-		} else {
-			a.log.Error("video image is unusable: fallback mode will be used", "path", a.cfg.Video.Image, "error", errText)
-		}
-	}
-	if ok {
-		a.lastImageErr = ""
-	} else {
-		a.lastImageErr = errText
-	}
-	return ok != prev
-}
-
-func (a *App) clearNowPlaying() {
-	if a.np == nil {
+// Refresh the normalized image without disturbing the live encoder.
+func (a *App) refreshImage(ctx context.Context) {
+	if a.art == nil {
 		return
 	}
-	if err := a.np.Set(""); err != nil {
-		a.log.Warn("cannot clear now_playing file", "path", a.np.Path(), "error", err)
+	ok, primaryErr, fallbackErr := a.art.refresh(ctx, a.cfg.Video)
+	if ctx.Err() != nil {
+		return
 	}
-}
-
-func (a *App) notifyChange() {
-	select {
-	case a.rescanCh <- struct{}{}:
-	default:
+	prev := a.imageOK.Swap(ok)
+	primary, fallback := "", ""
+	if primaryErr != nil {
+		primary = a.cfg.Redact(primaryErr.Error())
 	}
+	if fallbackErr != nil {
+		fallback = a.cfg.Redact(fallbackErr.Error())
+	}
+	if ok && !prev {
+		a.log.Info("video image is usable", "path", a.cfg.Video.PrimaryImage())
+	} else if !ok && (prev || primary != a.lastImageErr) {
+		a.log.Warn("video image is unusable: using fallback artwork", "error", primary)
+	}
+	if fallback != "" && fallback != a.lastFallbackErr {
+		a.log.Warn("cannot use configured fallback artwork or publish frame", "error", fallback)
+	}
+	templateErr := ""
+	if a.art.template.err != nil {
+		templateErr = a.redact(a.art.template.err.Error())
+		if templateErr != a.lastTemplateErr {
+			a.log.Warn("cannot render optional template layer", "error", templateErr)
+		}
+	}
+	a.lastImageErr, a.lastFallbackErr, a.lastTemplateErr = primary, fallback, templateErr
 }
 
 func trackRels(tracks []library.Track) []string {
@@ -365,24 +482,37 @@ func (a *App) rescanLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			a.rescanOnce()
+			a.rescanOnce(ctx)
+		case <-a.rescanRequest:
+			a.rescanOnce(ctx)
+			a.rescanPending.Store(false)
 		}
 	}
 }
 
-func (a *App) rescanOnce() {
-	diff, err := a.lib.Rescan()
+func (a *App) rescanOnce(ctx context.Context) {
+	a.rescanMu.Lock()
+	defer a.rescanMu.Unlock()
+	a.refreshImage(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	diff, err := a.lib.RescanContext(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	a.scanFailed.Store(err != nil)
 	if err != nil {
 		errText := err.Error()
 		if diff.Changed || errText != a.lastScanErr {
-			a.log.Error("music folder rescan failed: playlist cleared", "folder", a.cfg.Audio.Folder, "error", err)
+			a.log.Error("music library rescan failed: playlist cleared", "error", err)
 		} else {
-			a.log.Debug("music folder still unavailable", "folder", a.cfg.Audio.Folder, "error", err)
+			a.log.Debug("music library still unavailable", "error", err)
 		}
 		a.lastScanErr = errText
 	} else {
 		if a.lastScanErr != "" {
-			a.log.Info("music folder is available again", "folder", a.cfg.Audio.Folder, "tracks", a.lib.Size())
+			a.log.Info("music library is available again", "tracks", a.lib.Size())
 			a.lastScanErr = ""
 		}
 		if diff.Changed {
@@ -402,17 +532,12 @@ func (a *App) rescanOnce() {
 	for _, w := range diff.Warnings {
 		a.log.Warn("library warning", "detail", w)
 	}
-	imgChanged := a.refreshImage()
-	if diff.Changed || err != nil || imgChanged {
-		a.notifyChange()
-	}
 }
 
 type outcome int
 
 const (
 	outcomeFailure outcome = iota
-	outcomeModeChange
 	outcomeShutdown
 )
 
@@ -424,33 +549,6 @@ func nextBackoff(d, max time.Duration) time.Duration {
 	return d
 }
 
-type backoffResult int
-
-const (
-	backoffRetry backoffResult = iota
-	backoffStop
-	backoffModeChanged
-)
-
-// waitBackoff sleeps for d and reports whether to retry, stop (shutdown) or
-// retry immediately because the stream mode changed meanwhile.
-func (a *App) waitBackoff(ctx context.Context, d time.Duration, mode string) backoffResult {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return backoffStop
-		case <-timer.C:
-			return backoffRetry
-		case <-a.rescanCh:
-			if a.currentMode() != mode {
-				return backoffModeChanged
-			}
-		}
-	}
-}
-
 // supervise runs the FFmpeg sessions until ctx is cancelled.
 func (a *App) supervise(ctx context.Context) {
 	backoff := a.cfg.Stream.ReconnectDelay.Duration()
@@ -459,14 +557,15 @@ func (a *App) supervise(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		mode := a.currentMode()
-		a.setMode(mode)
-		if mode == config.ModeFallback {
-			a.pl.EnterFallback()
-			a.clearNowPlaying()
-		} else {
-			// Restore the current track title before FFmpeg starts.
-			a.pl.PrepareNowPlaying()
+		if a.audio == nil {
+			if !a.imageOK.Load() || a.lib.Size() == 0 {
+				a.setMode(config.ModeFallback)
+				a.pl.EnterFallback()
+			} else {
+				a.setMode(config.ModeNormal)
+				// Restore the current track title before FFmpeg starts.
+				a.pl.PrepareNowPlaying()
+			}
 		}
 		if restarted {
 			a.restarts.Add(1)
@@ -475,33 +574,49 @@ func (a *App) supervise(ctx context.Context) {
 
 		in := streamer.BuildInput{
 			Config:    a.cfg,
-			Mode:      mode,
+			Mode:      config.ModeNormal, // one video + PCM pipeline for both content modes
 			FontFile:  a.font,
+			TextFile:  a.overlay,
+			Template:  a.templateText,
 			OutputURL: a.outputURL,
+		}
+		if a.art != nil {
+			in.Artwork = a.art.path
 		}
 		startedAt := time.Now()
 		sess, err := a.runner.Start(in)
 		if err != nil {
-			a.log.Error("failed to start ffmpeg", "error", err)
-			backoff = a.handleFailureWait(ctx, backoff, mode)
+			a.stateMu.Lock()
+			a.lastError = "ffmpeg_start_failed"
+			a.stateMu.Unlock()
+			a.log.Error("failed to start ffmpeg", "error", a.cfg.Redact(err.Error()))
+			backoff = a.handleFailureWait(ctx, backoff)
 			if backoff < 0 {
 				return
 			}
 			continue
 		}
-		a.ffmpegActive.Store(true)
-		a.log.Info("ffmpeg session started", "mode", mode, "pid", sess.PID())
+		a.stateMu.Lock()
+		a.session = sess
+		a.stateMu.Unlock()
+		a.log.Info("ffmpeg session started", "pid", sess.PID())
 
-		oc := a.watchSession(ctx, sess, mode)
-		a.ffmpegActive.Store(false)
+		oc := a.watchSession(ctx, sess)
+		a.stateMu.Lock()
+		a.session = nil
+		a.lastError = ""
+		if oc == outcomeFailure {
+			a.lastError = "ffmpeg_exited"
+			if sess.WatchdogFired() {
+				a.lastError = "ffmpeg_stalled"
+			}
+		}
+		a.stateMu.Unlock()
 		ran := time.Since(startedAt)
 
 		switch oc {
 		case outcomeShutdown:
 			return
-		case outcomeModeChange:
-			backoff = a.cfg.Stream.ReconnectDelay.Duration()
-			continue
 		default:
 			if ran >= stableSessionAfter {
 				backoff = a.cfg.Stream.ReconnectDelay.Duration()
@@ -510,13 +625,12 @@ func (a *App) supervise(ctx context.Context) {
 				a.log.Warn("ffmpeg session killed by progress watchdog", "ran", ran.Round(time.Second))
 			} else {
 				a.log.Warn("ffmpeg session ended unexpectedly",
-					"error", sess.Err(), "ran", ran.Round(time.Second), "stderr", sess.LastStderr())
+					"error", a.cfg.Redact(fmt.Sprint(sess.Err())), "ran", ran.Round(time.Second), "stderr", sess.LastStderr())
 			}
-			backoff = a.handleFailureWait(ctx, backoff, mode)
+			backoff = a.handleFailureWait(ctx, backoff)
 			if backoff < 0 {
 				return
 			}
-			continue
 		}
 	}
 }
@@ -524,106 +638,86 @@ func (a *App) supervise(ctx context.Context) {
 // handleFailureWait sleeps according to the current backoff and advances the
 // backoff for the next failure. It returns a negative backoff when the service
 // must shut down.
-func (a *App) handleFailureWait(ctx context.Context, backoff time.Duration, mode string) time.Duration {
-	switch a.waitBackoff(ctx, backoff, mode) {
-	case backoffStop:
+func (a *App) handleFailureWait(ctx context.Context, backoff time.Duration) time.Duration {
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
 		return -1
-	case backoffModeChanged:
-		return a.cfg.Stream.ReconnectDelay.Duration()
-	default:
+	case <-timer.C:
 		return nextBackoff(backoff, maxBackoff)
 	}
 }
 
-func (a *App) watchSession(ctx context.Context, sess *streamer.Session, mode string) outcome {
-	if mode == config.ModeFallback {
-		for {
-			select {
-			case <-ctx.Done():
-				a.log.Info("stopping ffmpeg (shutdown)")
-				sess.Stop(true)
-				return outcomeShutdown
-			case <-sess.Done():
-				if ctx.Err() != nil {
-					a.log.Info("stopping ffmpeg (shutdown)")
-					sess.Stop(true)
-					return outcomeShutdown
-				}
-				return outcomeFailure
-			case <-a.rescanCh:
-				if a.currentMode() != mode {
-					a.log.Info("mode changed: restarting pipeline", "from", mode, "to", a.currentMode())
-					sess.Stop(true)
-					return outcomeModeChange
-				}
-			}
-		}
+func (a *App) watchSession(ctx context.Context, sess *streamer.Session) outcome {
+	if a.audio != nil {
+		return a.watchPCM(ctx, sess)
 	}
-
 	feedCtx, cancelFeed := context.WithCancel(ctx)
 	defer cancelFeed()
 	feedCh := make(chan error, 1)
-	go func() { feedCh <- a.pl.Feed(feedCtx, sess.Stdin()) }()
-	waitFeed := func() {
-		select {
-		case <-feedCh:
-		case <-time.After(2 * time.Second):
-		}
-	}
+	go func() {
+		feedCh <- a.pl.FeedContinuous(feedCtx, sess.Stdin(), a.imageOK.Load, func(fallback bool) {
+			if fallback {
+				a.setMode(config.ModeFallback)
+			} else {
+				a.setMode(config.ModeNormal)
+			}
+		})
+	}()
 
-	for {
-		select {
-		case <-ctx.Done():
-			cancelFeed()
-			a.log.Info("stopping ffmpeg (shutdown)")
+	// Cancellation stops the decoder; stopping FFmpeg releases a blocked
+	// PCM write. Join before another session takes ownership of playback.
+	select {
+	case <-ctx.Done():
+		cancelFeed()
+		a.log.Info("stopping ffmpeg (shutdown)")
+		sess.Stop(true)
+		<-feedCh
+		return outcomeShutdown
+	case err := <-feedCh:
+		if ctx.Err() != nil {
 			sess.Stop(true)
-			waitFeed()
 			return outcomeShutdown
-		case err := <-feedCh:
-			if ctx.Err() != nil {
-				sess.Stop(true)
-				return outcomeShutdown
-			}
-			if errors.Is(err, player.ErrPlaylistEmpty) {
-				a.log.Info("playlist is empty: switching to fallback mode")
-				sess.Stop(true)
-				return outcomeModeChange
-			}
-			a.log.Warn("audio feed stopped", "error", err)
-			sess.Stop(false)
-			select {
-			case <-sess.Done():
-			case <-time.After(2 * time.Second):
-			}
-			return outcomeFailure
-		case <-sess.Done():
-			cancelFeed()
-			waitFeed()
-			if ctx.Err() != nil {
-				a.log.Info("stopping ffmpeg (shutdown)")
-				return outcomeShutdown
-			}
-			return outcomeFailure
-		case <-a.rescanCh:
-			if a.currentMode() != mode {
-				a.log.Info("mode changed: restarting pipeline", "from", mode, "to", a.currentMode())
-				cancelFeed()
-				sess.Stop(true)
-				waitFeed()
-				return outcomeModeChange
-			}
 		}
+		a.log.Warn("audio feed stopped", "error", a.cfg.Redact(err.Error()))
+		sess.Stop(false)
+		return outcomeFailure
+	case <-sess.Done():
+		cancelFeed()
+		<-feedCh
+		if ctx.Err() != nil {
+			return outcomeShutdown
+		}
+		return outcomeFailure
 	}
 }
 
 // Run starts the HTTP server, background workers and the stream supervisor
 // and blocks until ctx is cancelled (SIGINT/SIGTERM).
 func (a *App) Run(ctx context.Context) error {
+	if err := a.cfg.HTTP.ValidateAdmin(a.cfg.Audio.StateFile); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", a.cfg.HTTP.Listen)
 	if err != nil {
 		return fmt.Errorf("http listen %s: %w", a.cfg.HTTP.Listen, err)
 	}
-	srv := &http.Server{Handler: api.Handler(a.Status, a.Healthy)}
+	return a.runListener(ctx, ln)
+}
+
+func (a *App) runListener(ctx context.Context, ln net.Listener) error {
+	if err := a.cfg.ValidateHTTPAudioBind(ln.Addr().String()); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	srv := &http.Server{
+		Handler:           a.httpHandler(ln.Addr().String()),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+		WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+		ErrorLog:       slog.NewLogLogger(a.log.Handler(), slog.LevelError),
+	}
 	serveErr := make(chan error, 1)
 	go func() {
 		err := srv.Serve(ln)
@@ -651,10 +745,45 @@ func (a *App) Run(ctx context.Context) error {
 		a.rescanLoop(runCtx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.pl.RunCheckpoints(runCtx)
+	}()
+	if a.cfg.Audio.Processing.NormalizeLUFS != 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.pl.RunLoudness(runCtx)
+		}()
+	}
+
+	if a.templateProgress != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); a.updateProgress(runCtx) }()
+	}
+	if a.loadTrackArtwork != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); a.updatePlaybackArtwork(runCtx) }()
+	}
+	if a.audio != nil {
+		wg.Add(2)
+		go func() { defer wg.Done(); a.playSharedPCM(runCtx) }()
+		go func() { defer wg.Done(); a.serveAudio(runCtx) }()
+		if !a.cfg.RTMP.Disabled {
+			wg.Add(1)
+			go func() { defer wg.Done(); a.superviseAudio(runCtx) }()
+		}
+	}
+
 	superviseDone := make(chan struct{})
 	go func() {
-		a.supervise(runCtx)
-		close(superviseDone)
+		defer close(superviseDone)
+		if a.cfg.RTMP.Disabled {
+			a.superviseAudio(runCtx)
+		} else {
+			a.supervise(runCtx)
+		}
 	}()
 
 	var runErr error
@@ -676,6 +805,9 @@ func (a *App) Run(ctx context.Context) error {
 	_ = srv.Shutdown(shutdownCtx)
 	cancel()
 	wg.Wait()
+	if err := a.pl.Checkpoint(); err != nil {
+		a.log.Warn("cannot save final player checkpoint", "error", a.cfg.Redact(err.Error()))
+	}
 	if !serveConsumed {
 		<-serveErr
 	}

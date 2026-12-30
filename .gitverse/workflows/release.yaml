@@ -49,9 +49,28 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
 
+      - name: Format and vet
+        shell: bash
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
       - name: Run Go tests
         shell: bash
-        run: go test -race ./...
+        run: go test -race -count=1 ./...
+
+      - name: Installer regression tests
+        shell: bash
+        run: |
+          python3 -m py_compile scripts/install_linux.py scripts/test_install_linux.py
+          cd scripts
+          python3 -m unittest -q test_install_linux.py
+
+      - name: Check console JavaScript
+        shell: bash
+        run: |
+          node --check internal/api/console/console.js
+          node --test internal/api/console/console.test.js
 
       - name: Build and verify Linux archives
         shell: bash
@@ -79,7 +98,7 @@ jobs:
           if [[ -n $previous ]]; then range="$previous..HEAD"; fi
           {
             printf '%s\n\n' 'folder-radio: онлайн-радио из папки с музыкой с трансляцией на Rutube. Статические бинарники для Linux: amd64, arm64, armv7, armv6.'
-            printf '%s\n\n' 'В каждом архиве: бинарник folder-radio, README.md, config.example.yaml, LICENSE и лицензии встроенного шрифта. Целостность архивов проверяйте по checksums.txt.'
+            printf '%s\n\n' 'В каждом архиве: бинарник folder-radio, README.md, справочник REST API, config.example.yaml, файлы systemd и sysusers, LICENSE и лицензии встроенного шрифта. Целостность архивов проверяйте по checksums.txt.'
             git log --no-merges -n 150 --format='- %s (%h)' "$range" --
           } > dist/release-notes.md
           cat dist/release-notes.md

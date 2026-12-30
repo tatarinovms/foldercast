@@ -298,8 +298,8 @@ func TestFeedResumeAfterEncoderFailure(t *testing.T) {
 		counter++
 		n := counter
 		mu.Unlock()
-		if n == 1 {
-			return &fakeStream{data: bytes.Repeat([]byte{1}, 100*1024)}, nil
+		if n <= 2 {
+			return &fakeStream{data: bytes.Repeat([]byte{1}, 2*feedChunkBytes)}, nil
 		}
 		if n == 3 {
 			cancel()
@@ -308,7 +308,7 @@ func TestFeedResumeAfterEncoderFailure(t *testing.T) {
 	}
 	h.player.opts.Opener = opener
 
-	// First session: writer fails on the second 32 KiB chunk -> write error.
+	// First session: writer fails on the second PCM chunk.
 	w := &failWriter{failAt: 2}
 	err := h.player.Feed(ctx, w)
 	if err == nil || !strings.Contains(err.Error(), "write PCM to encoder") {
@@ -324,10 +324,14 @@ func TestFeedResumeAfterEncoderFailure(t *testing.T) {
 		t.Errorf("PrepareNowPlaying content = %q, want \"a\"", got)
 	}
 
-	// Second session resumes the same track from its beginning.
-	err = h.player.Feed(ctx, countWriter{})
+	// Second session starts at the last accepted PCM frame.
+	resumed := &failWriter{}
+	err = h.player.Feed(ctx, resumed)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("second Feed err = %v, want context.Canceled", err)
+	}
+	if resumed.buf.Len() != feedChunkBytes {
+		t.Fatalf("resumed bytes = %d, want %d", resumed.buf.Len(), feedChunkBytes)
 	}
 	mu.Lock()
 	got := append([]string(nil), opened...)
@@ -375,6 +379,25 @@ func TestFeedDecoderFailureSkipsToNext(t *testing.T) {
 	}
 }
 
+func TestContinuousFeedFallsBackWhenEveryDecoderFails(t *testing.T) {
+	h := newHarness(t, []string{"broken.mp3"}, func(o *Options, _ string) {
+		o.Opener = func(context.Context, string, bool) (source.Stream, error) {
+			return &fakeStream{waitErr: errors.New("synthetic decoder error")}, nil
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var pcm bytes.Buffer
+	var modes []bool
+	err := h.player.FeedContinuous(ctx, &pcm, nil, func(fallback bool) {
+		modes = append(modes, fallback)
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || len(modes) != 1 || !modes[0] || !bytes.Equal(pcm.Bytes(), make([]byte, feedChunkBytes)) {
+		t.Fatalf("expected fallback silence and cancellation: %v, %v, %d bytes", err, modes, pcm.Len())
+	}
+}
+
 func TestFeedOpenErrorSkipsToNext(t *testing.T) {
 	h := newHarness(t, []string{"a.mp3", "b.mp3"}, func(o *Options, dir string) {
 		o.JingleEveryN = 0
@@ -414,8 +437,7 @@ func TestPrepareNowPlayingClearsWithoutResume(t *testing.T) {
 func TestEnterFallbackAndState(t *testing.T) {
 	h := newHarness(t, []string{"a.mp3"}, nil)
 	p := h.player
-	p.beginItem(item{Path: "/music/a.mp3", Rel: "a.mp3", Title: "Artist — Title", Source: "tags"})
-	p.bytesWritten.Store(int64(source.BytesPerSecond))
+	p.beginItem(item{Path: "/music/a.mp3", Rel: "a.mp3", Title: "Artist — Title", Source: "tags", savedItem: savedItem{Frames: source.SampleRate}}, true)
 	st := p.State()
 	if st.TrackRel != "a.mp3" || st.Title != "Artist — Title" || st.Source != "tags" || st.Jingle {
 		t.Errorf("state = %+v", st)
@@ -424,7 +446,7 @@ func TestEnterFallbackAndState(t *testing.T) {
 		t.Errorf("position = %v, want ~1.0", st.PositionSeconds)
 	}
 
-	p.beginItem(item{Path: "/music/jingle.mp3", Jingle: true})
+	p.beginItem(item{Path: "/music/jingle.mp3", Jingle: true}, true)
 	st = p.State()
 	if !st.Jingle || st.Title != "" || st.Source != "" || st.TrackRel != "" {
 		t.Errorf("jingle state = %+v", st)

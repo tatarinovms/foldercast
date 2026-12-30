@@ -20,7 +20,10 @@ type BuildInput struct {
 	Config    *config.Config
 	Mode      string // config.ModeNormal or config.ModeFallback
 	FontFile  string // absolute path to the resolved TTF font
+	TextFile  string // optional private drawtext input
 	OutputURL string // full RTMP URL including the stream key
+	Artwork   string // optional private, atomically refreshed fixed-format JPEG
+	Template  source.TemplateText
 }
 
 // BuildArgs returns the FFmpeg arguments (without the binary path) for the
@@ -50,24 +53,37 @@ func buildNormalArgs(in BuildInput) []string {
 		Margin:         c.Video.NPMargin,
 		FontSize:       c.Video.NPFontSize,
 		FontColor:      c.Video.NPColor,
+		Template:       in.Template,
+	}
+	if in.TextFile != "" {
+		iv.NowPlayingFile = in.TextFile
 	}
 
 	args := []string{
 		"-hide_banner", "-loglevel", "warning",
-		// Video: loop the static image forever at the target frame rate.
-		"-loop", "1", "-framerate", strconv.Itoa(fps), "-i", c.Video.Image,
+	}
+	if in.Artwork != "" {
+		// Limit probing as well as read-ahead: otherwise FFmpeg may cache
+		// several seconds of the first image before the real-time loop.
+		// Each new image2 packet reopens the stable path.
+		args = append(args, "-re", "-thread_queue_size", "2", "-probesize", "32", "-fpsprobesize", "0", "-threads", "1",
+			"-f", "image2", "-pattern_type", "none", "-loop", "1", "-framerate", strconv.Itoa(fps), "-i", in.Artwork)
+	} else {
+		args = append(args, "-loop", "1", "-framerate", strconv.Itoa(fps), "-i", c.Video.Image)
+	}
+	args = append(args,
 		// Audio: raw PCM pushed by the service into stdin (the service paces
 		// writes in real time). Probing is disabled so FFmpeg opens the RTMP
 		// output immediately instead of first reading seconds of PCM.
 		"-probesize", "32", "-analyzeduration", "0",
-		"-f", "s16le", "-ar", rate, "-ac", "2", "-i", "pipe:0",
+		"-f", source.PCMFormat, "-ar", strconv.Itoa(source.SampleRate), "-ac", strconv.Itoa(source.Channels), "-i", "pipe:0",
 		"-map", "0:v:0", "-map", "1:a:0",
 		"-vf", iv.Filter(),
 		"-c:v", "libx264", "-preset", c.Stream.Preset, "-tune", "stillimage",
 		"-profile:v", "high", "-pix_fmt", "yuv420p",
 		"-b:v", vb, "-minrate", vb, "-maxrate", vb, "-bufsize", doubleBitrate(vb),
 		"-g", gop, "-keyint_min", gop, "-sc_threshold", "0",
-	}
+	)
 	args = append(args, audioEncodeArgs(c, rate)...)
 	args = append(args,
 		"-f", "flv", "-flvflags", "no_duration_filesize",
@@ -92,7 +108,7 @@ func buildFallbackArgs(in BuildInput) []string {
 	args := []string{
 		"-hide_banner", "-loglevel", "warning",
 		"-re", "-f", "lavfi", "-i", fv.Input(),
-		"-re", "-f", "lavfi", "-i", source.FallbackAudioInput(c.Stream.AudioSampleRate),
+		"-re", "-f", "lavfi", "-i", source.FallbackAudioInput(source.SampleRate),
 		"-map", "0:v:0", "-map", "1:a:0",
 		"-vf", fv.Filter(),
 		"-af", source.FallbackAudioFilter(),
@@ -114,6 +130,18 @@ func audioEncodeArgs(c *config.Config, rate string) []string {
 		"-c:a", "aac", "-profile:a", "aac_low",
 		"-b:a", c.Stream.AudioBitrate,
 		"-ar", rate, "-ac", "2",
+	}
+}
+
+// mp3Args emits a live stream without file-level seek headers and disables
+// the bit reservoir so new listeners can decode from the next frame sync.
+func mp3Args(rate int) []string {
+	return []string{
+		"-hide_banner", "-loglevel", "warning", "-nostdin",
+		"-probesize", "32", "-analyzeduration", "0",
+		"-f", source.PCMFormat, "-ar", strconv.Itoa(source.SampleRate), "-ac", strconv.Itoa(source.Channels), "-i", "pipe:0",
+		"-c:a", "libmp3lame", "-b:a", "128k", "-ar", strconv.Itoa(rate), "-ac", "2", "-reservoir", "0",
+		"-id3v2_version", "0", "-write_xing", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1",
 	}
 }
 

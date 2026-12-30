@@ -6,6 +6,8 @@ folder-radio-*
 # Local configuration (may contain the stream key)
 /config.yaml
 /now_playing.txt
+/player_state.json
+/.foldercast-state-*
 
 .DS_Store
 

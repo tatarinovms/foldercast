@@ -25,8 +25,11 @@ cleanup() {
 trap cleanup EXIT
 
 cp -- README.md LICENSE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md config.example.yaml "$stage/"
-mkdir -- "$stage/licenses"
+mkdir -p -- "$stage/licenses" "$stage/docs" "$stage/packaging/systemd" "$stage/packaging/sysusers"
 cp -- assets/fonts/LICENSE-DejaVu.txt assets/fonts/AUTHORS-DejaVu.txt "$stage/licenses/"
+cp -- docs/rest-api.md "$stage/docs/"
+cp -- packaging/systemd/foldercast.service "$stage/packaging/systemd/"
+cp -- packaging/sysusers/foldercast.conf "$stage/packaging/sysusers/"
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -47,7 +50,7 @@ build_archive() {
   env "${build_env[@]}" go build -mod=readonly -trimpath \
     -ldflags "-s -w -X main.version=$version -X main.commit=$commit -X main.date=$build_date" \
     -o "$stage/folder-radio" ./cmd/radio
-  tar -czf "$output/$archive" -C "$stage" folder-radio README.md LICENSE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md config.example.yaml licenses
+  tar -czf "$output/$archive" -C "$stage" folder-radio README.md LICENSE CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md config.example.yaml licenses docs packaging
   assets+=("$archive")
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -130,6 +131,49 @@ func TestPusherUnreachableOnlyWarns(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "secret-token") {
 		t.Errorf("push token leaked into logs: %s", logBuf.String())
+	}
+}
+
+func TestPusherDoesNotLogTokenFromMalformedURLOrRedirect(t *testing.T) {
+	const token = "fixture-kuma-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/api/push/"+token+"%xx")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	p := New(srv.URL+"/api/push/"+token+"%xx", time.Minute, time.Second, func() (string, string) { return "up", "streaming" }, logger)
+	p.push(context.Background())
+	p.pushURL = srv.URL + "/api/push/" + token
+	p.push(context.Background())
+	if got := logs.String(); strings.Contains(got, token) || !strings.Contains(got, "invalid push_url") || !strings.Contains(got, "push failed") {
+		t.Fatal("expected URL/redirect diagnostics without the synthetic Kuma token")
+	}
+}
+
+func TestPusherDoesNotFollowRedirect(t *testing.T) {
+	const token = "fixture-kuma-redirect-token"
+	var pushes, redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirected.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pushes.Add(1)
+		http.Redirect(w, r, target.URL+"/other", http.StatusFound)
+	}))
+	defer origin.Close()
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	p := New(origin.URL+"/api/push/"+token, time.Minute, time.Second, func() (string, string) { return "up", "streaming" }, logger)
+	p.push(context.Background())
+	if pushes.Load() != 1 || redirected.Load() != 0 {
+		t.Errorf("origin requests = %d, redirect target requests = %d; want 1 and 0", pushes.Load(), redirected.Load())
+	}
+	if got := logs.String(); !strings.Contains(got, "status=302") || strings.Contains(got, token) || strings.Contains(got, target.URL) {
+		t.Error("expected a safe HTTP status warning without the push token or redirect destination")
 	}
 }
 

@@ -1,4 +1,4 @@
-// Package api implements the service HTTP endpoints: /healthz and /status.
+// Package api serves compatibility probes and the optional operator console.
 package api
 
 import (
@@ -20,11 +20,14 @@ type Status struct {
 	FFmpegActive     bool    `json:"ffmpeg_active"`
 	NowPlaying       string  `json:"now_playing"`
 	NowPlayingSource string  `json:"now_playing_source"`
+	StreamState      string  `json:"stream_state"` // streaming | fallback | reconnecting | error
+	LastProgressAt   string  `json:"last_progress_at"`
+	LastError        string  `json:"last_error"`
 }
 
 // Handler returns the HTTP handler with two GET endpoints:
 //
-//	GET /healthz — 200 when the service is alive and FFmpeg is active, 503 otherwise;
+//	GET /healthz — 200 when the current FFmpeg session has recent advancing output, 503 otherwise;
 //	GET /status  — JSON status document.
 func Handler(status func() Status, healthy func() bool) http.Handler {
 	mux := http.NewServeMux()
@@ -44,5 +47,13 @@ func Handler(status func() Status, healthy func() bool) http.Handler {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(status())
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Serve only these exact paths; do not canonicalize arbitrary input
+		// into redirects that could echo paths or query strings.
+		if r.URL.Path != "/healthz" && r.URL.Path != "/status" {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }

@@ -26,8 +26,8 @@ const (
 type Runner struct {
 	FFmpegPath      string
 	Logger          *slog.Logger
-	Redact          func(string) string // masks the stream key in stderr/logs
-	ProgressTimeout time.Duration       // kill FFmpeg if no progress for this long
+	Redact          func(string) string // removes credentials from stderr/logs
+	ProgressTimeout time.Duration       // kill FFmpeg if output time does not advance for this long
 	GracefulTimeout time.Duration       // wait after SIGINT before SIGKILL
 }
 
@@ -47,15 +47,15 @@ func (r *Runner) logger() *slog.Logger {
 
 // Progress tracks FFmpeg -progress output.
 type Progress struct {
-	mu         sync.Mutex
-	lastUpdate time.Time
-	outTimeUS  int64
-	totalSize  int64
-	frames     int64
+	mu          sync.Mutex
+	lastAdvance time.Time
+	outTimeUS   int64
+	totalSize   int64
+	frames      int64
 }
 
 func newProgress() *Progress {
-	return &Progress{lastUpdate: time.Now()}
+	return &Progress{}
 }
 
 func (p *Progress) feedLine(line string) {
@@ -68,9 +68,9 @@ func (p *Progress) feedLine(line string) {
 	defer p.mu.Unlock()
 	switch key {
 	case "out_time_us":
-		if v, err := strconv.ParseInt(val, 10, 64); err == nil {
+		if v, err := strconv.ParseInt(val, 10, 64); err == nil && v > p.outTimeUS {
 			p.outTimeUS = v
-			p.lastUpdate = time.Now()
+			p.lastAdvance = time.Now()
 		}
 	case "total_size":
 		if v, err := strconv.ParseInt(val, 10, 64); err == nil {
@@ -80,19 +80,18 @@ func (p *Progress) feedLine(line string) {
 		if v, err := strconv.ParseInt(val, 10, 64); err == nil {
 			p.frames = v
 		}
-	case "progress":
-		p.lastUpdate = time.Now()
 	}
 }
 
-// LastUpdate returns the time of the last progress report.
-func (p *Progress) LastUpdate() time.Time {
+// LastAdvance returns the monotonic-backed time of the last new positive
+// output timestamp, or zero until this session has produced one.
+func (p *Progress) LastAdvance() time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.lastUpdate
+	return p.lastAdvance
 }
 
-// OutTime returns the last reported output timestamp in microseconds.
+// OutTime returns the highest output timestamp in microseconds (initially zero).
 func (p *Progress) OutTime() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -120,6 +119,7 @@ type Session struct {
 	progress *Progress
 
 	logger          *slog.Logger
+	startedAt       time.Time
 	progressTimeout time.Duration
 	gracefulTimeout time.Duration
 	stderrTail      *lineRing
@@ -132,14 +132,25 @@ type Session struct {
 
 // Start launches FFmpeg for the pipeline described by in.
 func (r *Runner) Start(in BuildInput) (*Session, error) {
-	args := withProgress(BuildArgs(in))
+	return r.start(BuildArgs(in), in.Mode == config.ModeNormal, nil)
+}
+
+// StartMP3 starts the independent audio-only encoder. dst must not block on
+// listeners: it runs in the pipe drain and must finish before the session ends.
+func (r *Runner) StartMP3(rate int, dst io.Writer) (*Session, error) {
+	return r.start(mp3Args(rate), true, dst)
+}
+
+func (r *Runner) start(args []string, pcm bool, dst io.Writer) (*Session, error) {
+	args = withProgress(args)
 	logger := r.logger()
 	logger.Debug("starting ffmpeg", "args", r.redact(strings.Join(args, " ")))
 
 	cmd := exec.Command(r.FFmpegPath, args...)
+	cmd.Stdout = dst
 
 	var stdin io.WriteCloser
-	if in.Mode == config.ModeNormal {
+	if pcm {
 		p, err := cmd.StdinPipe()
 		if err != nil {
 			return nil, fmt.Errorf("ffmpeg stdin pipe: %w", err)
@@ -149,10 +160,17 @@ func (r *Runner) Start(in BuildInput) (*Session, error) {
 
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		return nil, fmt.Errorf("ffmpeg stderr pipe: %w", err)
 	}
 	progressR, progressW, err := os.Pipe()
 	if err != nil {
+		_ = stderrPipe.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		return nil, fmt.Errorf("progress pipe: %w", err)
 	}
 	cmd.ExtraFiles = []*os.File{progressW}
@@ -181,6 +199,7 @@ func (r *Runner) Start(in BuildInput) (*Session, error) {
 		cmd:             cmd,
 		stdin:           stdin,
 		progress:        newProgress(),
+		startedAt:       time.Now(),
 		logger:          logger,
 		progressTimeout: pt,
 		gracefulTimeout: gt,
@@ -239,19 +258,23 @@ func (s *Session) readProgress(rc io.ReadCloser) {
 }
 
 func (s *Session) watchdog() {
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(max(time.Millisecond, min(time.Second, s.progressTimeout/4)))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-s.done:
 			return
 		case <-ticker.C:
-			stalled := time.Since(s.progress.LastUpdate())
+			last := s.progress.LastAdvance()
+			if last.IsZero() {
+				last = s.startedAt // startup grace; does not make the session healthy
+			}
+			stalled := time.Since(last)
 			if stalled <= s.progressTimeout {
 				continue
 			}
 			s.watchdogFired.Store(true)
-			s.logger.Error("ffmpeg produced no progress; killing stalled stream",
+			s.logger.Error("ffmpeg output time stopped advancing; killing stalled stream",
 				"stalled_for", stalled.Round(time.Second))
 			if s.cmd.Process != nil {
 				_ = s.cmd.Process.Kill()
@@ -263,6 +286,18 @@ func (s *Session) watchdog() {
 
 // Done is closed when the FFmpeg process has exited and its output is drained.
 func (s *Session) Done() <-chan struct{} { return s.done }
+
+// OutputHealth reports the last advance and whether the session still has
+// recent output. A restarted session has no progress until it produces output.
+func (s *Session) OutputHealth() (last time.Time, healthy bool) {
+	last = s.progress.LastAdvance()
+	select {
+	case <-s.done:
+		return last, false
+	default:
+		return last, !s.WatchdogFired() && !last.IsZero() && time.Since(last) <= s.progressTimeout
+	}
+}
 
 // Err returns the process exit error. Valid after Done is closed.
 func (s *Session) Err() error { return s.waitErr }

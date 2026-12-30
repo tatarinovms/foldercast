@@ -9,13 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"folder-radio/internal/config"
 	"folder-radio/internal/library"
 	"folder-radio/internal/nowplaying"
 	"folder-radio/internal/source"
@@ -31,13 +32,22 @@ type OpenerFunc func(ctx context.Context, path string, jingle bool) (source.Stre
 
 // Options configures a Player.
 type Options struct {
-	FFmpeg       string
-	Jingle       string
-	JingleEveryN int
-	NowPlaying   *nowplaying.Writer // nil disables any file writes
-	Resolver     *nowplaying.Resolver
-	Logger       *slog.Logger
-	Opener       OpenerFunc
+	FFmpeg                      string
+	Jingle                      string
+	JingleEveryN                int
+	NowPlaying                  *nowplaying.Writer // optional operator-facing file
+	Overlay                     *nowplaying.Writer // optional private drawtext input
+	ArtistOverlay, TitleOverlay *nowplaying.Writer // optional template lines
+	Resolver                    *nowplaying.Resolver
+	Logger                      *slog.Logger
+	Opener                      OpenerFunc
+	Redact                      func(string) string // optional sanitizer for decoder diagnostics
+	StateFile                   string
+	FallbackFile                string
+	Processing                  config.Processing
+	Programming                 Programming
+	Now                         func() time.Time // optional civil clock; PCM pacing uses monotonic time
+	Intn                        func(int) int    // optional RNG with math/rand.Intn semantics
 }
 
 // State is a point-in-time snapshot of playback for /status.
@@ -50,76 +60,73 @@ type State struct {
 }
 
 type item struct {
-	Path   string
-	Rel    string
-	Jingle bool
-	Title  string
-	Source string
+	Path                        string
+	Rel                         string
+	Jingle                      bool
+	Title                       string
+	Source                      string
+	Artist                      string // normalized, hashed repeat-guard identity
+	DisplayArtist, DisplayTitle string
+	savedItem
 }
 
-type currentItem struct {
-	item
-	startedAt time.Time
+// Playlist supplies immutable snapshots; rescans publish new snapshots without
+// reaching into playback state.
+type Playlist interface {
+	Snapshot() []library.Track
 }
 
 // Player is safe for concurrent use: Feed/Prepare/EnterFallback run in the
 // streaming goroutine while State is read by the HTTP handler.
 type Player struct {
-	lib  *library.Library
-	opts Options
+	lib      Playlist
+	opts     Options
+	loudness *loudnessCache
 
 	mu                sync.Mutex
-	cursor            int    // next index when lastTrackPath is no longer in the playlist
-	lastTrackPath     string // last started track, used to continue after rescan/restart
+	cursor            int    // v1 index fallback if neither slot remains
+	last, next        string // stable slot IDs; used to migrate a v1 checkpoint
+	migrateAnchors    bool
 	tracksSinceJingle int
-	resume            *item        // item interrupted by an encoder restart (replayed from the start)
-	current           *currentItem // item currently being fed
+	rotation          rotationState
+	pool              trackPool // disposable index of the immutable snapshot
+	previewPool       trackPool
+	operatorSnapshot  []library.Track
+	operatorCatalog   map[string]library.Track
+	jingles           jingleState
+	history           []HistoryEntry
+	resume            *savedItem // staged atomically with the queue advance
+	current           *item      // item visible in /status, nil during fallback
+	itemCancel        context.CancelCauseFunc
+	videoAttempt      uint64 // changes on every decoder attempt, even for the same file
+	operatorQueue     []string
 
-	bytesWritten atomic.Int64
+	checkpointMu sync.Mutex
+	saved        []byte // last successful checkpoint payload
 }
 
 // New creates a Player.
-func New(lib *library.Library, opts Options) *Player {
+func New(lib Playlist, opts Options) *Player {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Player{lib: lib, opts: opts}
-}
-
-func checkUsableFile(path string) error {
-	st, err := os.Stat(path)
-	if err != nil {
-		return err
+	p := &Player{lib: lib, opts: opts}
+	p.withDefaults()
+	if opts.Processing.NormalizeLUFS != 0 {
+		p.loudness = newLoudnessCache()
 	}
-	if st.IsDir() {
-		return errors.New("is a directory")
-	}
-	if st.Size() <= 0 {
-		return errors.New("file is empty")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return f.Close()
-}
-
-func (p *Player) jingleDueLocked() bool {
-	return p.opts.JingleEveryN > 0 && p.opts.Jingle != "" && p.tracksSinceJingle >= p.opts.JingleEveryN
-}
-
-func (p *Player) nextTrackIndexLocked(snap []library.Track) int {
-	if p.lastTrackPath != "" {
-		for i := range snap {
-			if snap[i].Path == p.lastTrackPath {
-				return (i + 1) % len(snap)
-			}
+	if opts.StateFile != "" {
+		c, err := loadCheckpoint(opts.StateFile)
+		if err == nil {
+			p.cursor, p.last, p.next = c.Cursor, c.Last, c.Next
+			p.tracksSinceJingle, p.resume = c.Jingles, c.Current
+			p.migrateAnchors = c.Rotation.Program == "" && (c.Last != "" || c.Next != "" || c.Cursor != 0)
+			p.rotation, p.jingles, p.history, p.operatorQueue = c.Rotation, c.JingleState, c.History, c.OperatorQueue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			opts.Logger.Warn("cannot restore player checkpoint; starting fresh", "error", p.redactError(err))
 		}
 	}
-	if p.cursor < 0 {
-		p.cursor = 0
-	}
-	return p.cursor % len(snap)
+	return p
 }
 
 // acquireNext returns the next item to play, or nil if the playlist is empty.
@@ -127,59 +134,134 @@ func (p *Player) acquireNext() *item {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.resume != nil {
-		it := *p.resume
-		return &it
-	}
 	snap := p.lib.Snapshot()
 	if len(snap) == 0 {
 		return nil
 	}
-	if p.jingleDueLocked() {
-		p.tracksSinceJingle = 0
-		if err := checkUsableFile(p.opts.Jingle); err != nil {
-			p.opts.Logger.Warn("jingle is not usable; insertion skipped", "path", p.opts.Jingle, "error", err)
-		} else {
-			return &item{Path: p.opts.Jingle, Jingle: true}
+	if p.resume != nil {
+		if it := p.resumeItemLocked(snap); it != nil {
+			return it
+		}
+		p.resume = nil
+	}
+	it := p.takeOperatorLocked(snap)
+	if it == nil {
+		now := p.opts.Now()
+		mode, folders := p.programAt(now)
+		pool := p.selectPoolLocked(snap, mode, folders, false)
+		if len(pool.ordered) == 0 {
+			return nil
+		}
+		it = p.nextJingleLocked(now)
+		if it == nil {
+			it = p.takeTrackLocked(pool, mode)
 		}
 	}
-
-	idx := p.nextTrackIndexLocked(snap)
-	t := snap[idx]
-	p.cursor = (idx + 1) % len(snap)
-	p.lastTrackPath = t.Path
-	p.tracksSinceJingle++
-
-	var res nowplaying.Result
-	if p.opts.Resolver != nil {
-		res = p.opts.Resolver.Resolve(t.Path)
-	} else {
-		base := filepath.Base(t.Path)
-		res = nowplaying.Result{Text: strings.TrimSuffix(base, filepath.Ext(base)), Source: "filename"}
+	if !it.Jingle && p.tracksSinceJingle < math.MaxInt {
+		p.tracksSinceJingle++ // preserve the legacy selection cadence
 	}
-	return &item{Path: t.Path, Rel: t.Rel, Title: res.Text, Source: res.Source}
+	if it.File != "" {
+		saved := it.savedItem
+		p.resume = &saved
+	}
+	return it
+}
+
+func newItem(path, rel string, jingle bool) *item {
+	it := &item{Path: path, Rel: rel, Jingle: jingle, savedItem: savedItem{Slot: digest(path), Jingle: jingle}}
+	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+		it.File = fileID(it.Slot, st)
+	}
+	return it
+}
+
+func (p *Player) resumeItemLocked(snap []library.Track) *item {
+	it := p.resume
+	if it == nil || len(snap) == 0 {
+		return nil
+	}
+	var candidate *item
+	if it.Jingle {
+		candidate = p.resumeJingleLocked(it.Slot)
+	} else {
+		for _, t := range snap {
+			if digest(t.Path) == it.Slot {
+				candidate = newItem(t.Path, t.Rel, false)
+				candidate.Artist = artistID(t)
+				break
+			}
+		}
+	}
+	if candidate == nil || candidate.File != it.File {
+		return nil
+	}
+	candidate.Frames = it.Frames
+	return candidate
+}
+
+func (p *Player) resolveTitle(it *item) {
+	if it.Jingle {
+		return
+	}
+	if p.opts.Resolver != nil {
+		res := p.opts.Resolver.Resolve(it.Path)
+		it.Title, it.Source = res.Text, res.Source
+		it.DisplayArtist, it.DisplayTitle = res.Artist, res.Title
+	} else {
+		base := filepath.Base(it.Path)
+		it.Title, it.Source = strings.TrimSuffix(base, filepath.Ext(base)), "filename"
+		it.DisplayTitle = it.Title
+	}
+	if p.opts.Redact != nil {
+		it.Title = p.opts.Redact(it.Title)
+		it.DisplayArtist = p.opts.Redact(it.DisplayArtist)
+		it.DisplayTitle = p.opts.Redact(it.DisplayTitle)
+	}
 }
 
 func (p *Player) updateNowPlaying(it item) {
-	if p.opts.NowPlaying == nil {
-		return
-	}
 	text := ""
 	if !it.Jingle {
 		text = it.Title
 	}
-	if err := p.opts.NowPlaying.Set(text); err != nil {
-		p.opts.Logger.Warn("cannot update now_playing file", "path", p.opts.NowPlaying.Path(), "error", err)
+	for _, line := range []struct {
+		w    *nowplaying.Writer
+		text string
+	}{
+		{p.opts.Overlay, text}, {p.opts.NowPlaying, text},
+		{p.opts.ArtistOverlay, limitTemplateLine(it.DisplayArtist)}, {p.opts.TitleOverlay, limitTemplateLine(it.DisplayTitle)},
+	} {
+		if err := line.w.Set(line.text); err != nil {
+			p.opts.Logger.Warn("cannot update now_playing file", "path", line.w.Path(), "error", err)
+		}
 	}
 }
 
-func (p *Player) beginItem(it item) {
+func limitTemplateLine(text string) string {
+	n := 0
+	for offset := range text {
+		if n == 96 {
+			return text[:offset] + "…"
+		}
+		n++
+	}
+	return text
+}
+
+func (p *Player) beginItem(it item, announce bool, cancel ...context.CancelCauseFunc) {
 	p.mu.Lock()
-	copied := it
-	p.resume = &copied
-	p.current = &currentItem{item: it, startedAt: time.Now()}
+	p.current = &it
+	p.videoAttempt++
+	if len(cancel) > 0 {
+		p.itemCancel = cancel[0]
+	}
 	p.mu.Unlock()
-	p.bytesWritten.Store(0)
+	if announce {
+		p.announceItem(it)
+	}
+}
+
+func (p *Player) announceItem(it item) {
 	p.updateNowPlaying(it)
 	if it.Jingle {
 		p.opts.Logger.Info("playing jingle", "path", it.Path)
@@ -193,15 +275,37 @@ func (p *Player) markDone() {
 	p.mu.Lock()
 	p.resume = nil
 	p.current = nil
+	p.itemCancel = nil
 	p.mu.Unlock()
-	p.bytesWritten.Store(0)
 }
 
-func (p *Player) open(ctx context.Context, path string, jingle bool) (source.Stream, error) {
+func (p *Player) open(ctx context.Context, it *item) (source.Stream, float64, error) {
 	if p.opts.Opener != nil {
-		return p.opts.Opener(ctx, path, jingle)
+		s, err := p.opts.Opener(ctx, it.Path, it.Jingle)
+		if err == nil && it.Frames > 0 {
+			_, err = io.CopyN(io.Discard, s, it.Frames*source.BytesPerFrame)
+			if err != nil {
+				_ = s.Close()
+				_ = s.Wait()
+			}
+		}
+		return s, 0, err
 	}
-	return source.OpenClip(ctx, p.opts.FFmpeg, path)
+	f, err := source.OpenLocalMedia(it.Path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || it.File != fileID(it.Slot, st) {
+		return nil, 0, errors.New("audio file changed before decoding")
+	}
+	stream, err := source.OpenPCM(ctx, p.opts.FFmpeg, f, it.Frames, false)
+	var gainDB float64
+	if err == nil && p.loudness != nil {
+		gainDB = p.loudness.gainDB(it, p.opts.Processing.NormalizeLUFS)
+	}
+	return stream, gainDB, err
 }
 
 // feedChunkBytes is the PCM chunk size fed to the encoder. 8 KiB is ~46 ms of
@@ -215,65 +319,197 @@ const feedChunkBytes = 8192
 // would push the whole track into FFmpeg's internal buffers instantly and
 // track changes (now-playing text, status position) would lead the actual
 // stream by a second or more.
-func (p *Player) copyPCM(ctx context.Context, dst io.Writer, src io.Reader, buf []byte, start time.Time, total *int64) (writeErr, readErr error) {
+func (p *Player) copyPCM(ctx context.Context, dst io.Writer, src io.Reader, buf []byte, pace *pacer, firstWrite func(), available func() bool, effects *pcmEffects) (frames int64, writeErr, readErr error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return frames, nil, err
 		}
-		n, rerr := src.Read(buf)
+		if available != nil && !available() {
+			return frames, nil, errPaused
+		}
+		var n int
+		var rerr error
+		if effects == nil {
+			n, rerr = readPCM(src, buf)
+		} else {
+			n, rerr = effects.read(src, buf)
+		}
+		// Don't flush read-ahead or count it as played on interruption.
+		if err := ctx.Err(); err != nil {
+			return frames, nil, err
+		}
+		if available != nil && !available() {
+			return frames, nil, errPaused
+		}
 		if n > 0 {
-			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return werr, nil
+			wrote, werr := writePCM(dst, buf[:n])
+			written := int64(wrote / source.BytesPerFrame)
+			frames += written
+			p.mu.Lock()
+			if written > 0 && p.current.Frames == 0 && !p.current.Jingle {
+				p.history = appendHistory(p.history, HistoryEntry{Track: p.current.Slot, Artist: p.current.Artist, At: p.opts.Now().UTC()})
 			}
-			p.bytesWritten.Add(int64(n))
-			*total += int64(n)
-			due := time.Duration(float64(*total) * float64(time.Second) / float64(source.BytesPerSecond))
-			if wait := time.Until(start.Add(due)); wait > 0 {
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
-				case <-timer.C:
+			p.current.Frames += written
+			if p.resume != nil {
+				if p.current.Frames > maxPositionFrames {
+					p.resume = nil // keep queue anchors rather than seek to a stale position
+				} else {
+					p.resume.Frames = p.current.Frames
 				}
+			}
+			p.mu.Unlock()
+			if werr != nil {
+				return frames, werr, nil
+			}
+			if firstWrite != nil {
+				firstWrite()
+				firstWrite = nil
+			}
+			if err := pace.wait(ctx, n); err != nil {
+				return frames, nil, err
 			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
-				return nil, nil
+				return frames, nil, nil
 			}
-			return nil, rerr
+			return frames, nil, rerr
 		}
 	}
 }
 
-// Feed streams raw PCM (s16le 44.1 kHz stereo) to w continuously until ctx is
-// cancelled, the playlist becomes empty (ErrPlaylistEmpty) or writing to w
-// fails (encoder dead). On encoder failure the current item is remembered and
-// replayed from its beginning by the next Feed call.
+func readPCM(r io.Reader, buf []byte) (int, error) {
+	n, err := io.ReadFull(r, buf)
+	if err == io.ErrUnexpectedEOF {
+		err = io.EOF
+	}
+	return n - n%source.BytesPerFrame, err
+}
+
+func writePCM(w io.Writer, pcm []byte) (int, error) {
+	n, err := w.Write(pcm)
+	if n != len(pcm) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// Feed streams playlist PCM until cancellation, an empty library, or an
+// encoder write error. Interrupted items resume at their last written frame.
 func (p *Player) Feed(ctx context.Context, w io.Writer) error {
+	return p.feed(ctx, w, nil, nil)
+}
+
+// FeedContinuous keeps PCM flowing with a looped local clip or silence when
+// playlist playback is not possible. available can temporarily pause the
+// playlist (e.g. unavailable artwork); it is checked between PCM chunks.
+func (p *Player) FeedContinuous(ctx context.Context, w io.Writer, available func() bool, onFallback func(bool)) error {
+	if onFallback == nil {
+		onFallback = func(bool) {}
+	}
+	return p.feed(ctx, w, available, onFallback)
+}
+
+var errPaused = errors.New("playlist paused")
+
+type pacer struct {
+	start time.Time
+	total int64
+}
+
+func (p *pacer) wait(ctx context.Context, n int) error {
+	p.total += int64(n)
+	due := time.Duration(float64(p.total) * float64(time.Second) / float64(source.BytesPerSecond))
+	wait := time.Until(p.start.Add(due))
+	if wait <= 0 {
+		// Don't accumulate an unbounded catch-up burst after a blocked write
+		// or slow source open. Keep the same PCM format and byte timeline.
+		p.start, p.total = time.Now(), 0
+		return ctx.Err()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (p *Player) feed(ctx context.Context, w io.Writer, available func() bool, onFallback func(bool)) error {
 	buf := make([]byte, feedChunkBytes)
-	start := time.Now()
-	var total int64
+	var silence [feedChunkBytes]byte
+	pace := pacer{start: time.Now()}
+	fallback, reported := false, false
+	var clip fallbackClip
+	defer clip.stop()
+	var failed int
+	var retryAt time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		it := p.acquireNext()
-		if it == nil {
-			return ErrPlaylistEmpty
+		var it *item
+		if (available == nil || available()) && !time.Now().Before(retryAt) {
+			it = p.acquireNext()
 		}
-		p.beginItem(*it)
-
-		stream, err := p.open(ctx, it.Path, it.Jingle)
-		if err != nil {
-			p.opts.Logger.Warn("cannot open audio source; skipping", "path", it.Path, "jingle", it.Jingle, "error", err)
-			p.markDone()
+		if it == nil {
+			if onFallback == nil {
+				return ErrPlaylistEmpty
+			}
+			if !fallback {
+				p.EnterFallback()
+				fallback, reported = true, true
+				onFallback(true)
+				clip.start(ctx, p)
+			}
+			pcm := silence[:]
+			select {
+			case chunk := <-clip.chunks:
+				pcm = chunk
+			default:
+			}
+			if _, err := writePCM(w, pcm); err != nil {
+				return fmt.Errorf("write fallback PCM to encoder: %w", err)
+			}
+			if err := pace.wait(ctx, len(pcm)); err != nil {
+				return err
+			}
 			continue
 		}
+		p.resolveTitle(it)
+		itemCtx, cancelItem := context.WithCancelCause(ctx)
+		p.beginItem(*it, !fallback, cancelItem)
 
-		writeErr, readErr := p.copyPCM(ctx, w, stream, buf, start, &total)
-		canceled := ctx.Err() != nil
+		stream, gainDB, err := p.open(itemCtx, it)
+		if err != nil {
+			cause := p.finishAttempt(itemCtx, cancelItem)
+			if cause == errOperatorSkip {
+				continue
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			p.opts.Logger.Warn("cannot open audio source; skipping", "path", it.Path, "jingle", it.Jingle, "error", p.redactError(err))
+			p.markDone()
+			failed, retryAt = p.recordFailure(failed, onFallback != nil)
+			continue
+		}
+		var firstWrite func()
+		if onFallback != nil && (fallback || !reported) {
+			firstWrite = func() {
+				clip.stop()
+				if fallback {
+					p.announceItem(*it)
+				}
+				fallback, reported = false, true
+				onFallback(false)
+			}
+		}
+		effects := newPCMEffects(p.opts.Processing, gainDB)
+		frames, writeErr, readErr := p.copyPCM(itemCtx, w, stream, buf, &pace, firstWrite, available, effects)
+		canceled := itemCtx.Err() != nil
 		var waitErr error
 		if writeErr == nil && readErr == nil && !canceled {
 			// Pure EOF: let the decoder exit on its own so its exit status is
@@ -285,33 +521,58 @@ func (p *Player) Feed(ctx context.Context, w io.Writer) error {
 			waitErr = stream.Wait()
 		}
 
-		if canceled {
-			// Keep resume set: the next session replays this item.
+		cause := p.finishAttempt(itemCtx, cancelItem)
+		if ctx.Err() != nil {
+			// Keep the item and its last fully written frame unless explicitly skipped.
 			return ctx.Err()
 		}
 		if writeErr != nil {
 			// Encoder died/stalled: keep resume set for the restart.
 			return fmt.Errorf("write PCM to encoder: %w", writeErr)
 		}
+		if cause == errOperatorSkip {
+			continue
+		}
+		if errors.Is(readErr, errPaused) {
+			if fallback {
+				p.EnterFallback()
+			}
+			continue // retain queue position while artwork is unavailable
+		}
 		if readErr != nil || waitErr != nil {
 			err := readErr
 			if err == nil {
 				err = waitErr
 			}
-			written := p.bytesWritten.Load()
 			what := "track"
 			if it.Jingle {
 				what = "jingle"
 			}
-			p.opts.Logger.Warn("audio source failed", "path", it.Path, "source", what, "bytes", written, "error", err)
-			if written == 0 {
-				// Unplayable file: skip it and move to the next item.
-				p.markDone()
-				continue
-			}
+			p.opts.Logger.Warn("audio source failed", "path", it.Path, "source", what, "frames", frames, "error", p.redactError(err))
+		}
+		if frames == 0 && it.Frames == 0 {
+			failed, retryAt = p.recordFailure(failed, onFallback != nil)
+		} else {
+			failed = 0
 		}
 		p.markDone()
 	}
+}
+
+func (p *Player) recordFailure(failed int, continuous bool) (int, time.Time) {
+	if continuous && failed+1 >= max(1, len(p.pool.ordered)) {
+		// Even with a nonempty snapshot all decoders can fail (e.g. a
+		// removed mount or no ffprobe). Pace retries with fallback PCM.
+		return 0, time.Now().Add(time.Second)
+	}
+	return failed + 1, time.Time{}
+}
+
+func (p *Player) redactError(err error) string {
+	if p.opts.Redact != nil {
+		return p.opts.Redact(err.Error())
+	}
+	return err.Error()
 }
 
 // Invalidate drops cached tag lookups for the given paths (new or modified
@@ -329,29 +590,28 @@ func (p *Player) Invalidate(paths []string) {
 // resumed before FFmpeg starts, or clears the file if nothing is resumed, so
 // the restored title is in place before the first frame is encoded.
 func (p *Player) PrepareNowPlaying() {
-	if p.opts.NowPlaying == nil {
+	if p.opts.NowPlaying == nil && p.opts.Overlay == nil && p.opts.ArtistOverlay == nil && p.opts.TitleOverlay == nil {
 		return
 	}
 	p.mu.Lock()
-	text := ""
-	if p.resume != nil && !p.resume.Jingle {
-		text = p.resume.Title
-	}
+	it := p.resumeItemLocked(p.lib.Snapshot())
 	p.mu.Unlock()
-	if err := p.opts.NowPlaying.Set(text); err != nil {
-		p.opts.Logger.Warn("cannot update now_playing file", "path", p.opts.NowPlaying.Path(), "error", err)
+	if it == nil {
+		it = &item{}
+	} else {
+		p.resolveTitle(it)
 	}
+	p.updateNowPlaying(*it)
 }
 
-// EnterFallback clears current-item state when the service switches to
-// fallback mode.
+// EnterFallback clears visible state but keeps the interrupted item and queue.
+// Only the playback owner calls this, never the status or checkpoint workers.
 func (p *Player) EnterFallback() {
 	p.mu.Lock()
-	p.resume = nil
 	p.current = nil
-	p.tracksSinceJingle = 0
+	p.itemCancel = nil
 	p.mu.Unlock()
-	p.bytesWritten.Store(0)
+	p.updateNowPlaying(item{})
 }
 
 // State returns a snapshot for /status.
@@ -367,7 +627,7 @@ func (p *Player) State() State {
 		Title:           cur.Title,
 		Source:          cur.Source,
 		Jingle:          cur.Jingle,
-		PositionSeconds: float64(p.bytesWritten.Load()) / float64(source.BytesPerSecond),
+		PositionSeconds: float64(cur.Frames) / source.SampleRate,
 	}
 	if cur.Jingle {
 		st.TrackRel = ""

@@ -43,7 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Stream.Preset != "veryfast" || cfg.Stream.VideoBitrate != "4000k" || cfg.Stream.AudioBitrate != "128k" {
 		t.Errorf("stream defaults wrong: %+v", cfg.Stream)
 	}
-	if cfg.HTTP.Listen != ":8080" {
+	if cfg.HTTP.Listen != "127.0.0.1:8080" || cfg.HTTP.AdminEnabled {
 		t.Errorf("Listen = %q", cfg.HTTP.Listen)
 	}
 	if len(cfg.Audio.Extensions) != 5 {
@@ -182,10 +182,6 @@ rtmp:
 	if cfg.OutputURL() != "rtmp://rtmp.example/live/abc/def/ghi" {
 		t.Errorf("OutputURL = %q", cfg.OutputURL())
 	}
-	masked := cfg.MaskedOutputURL()
-	if strings.Contains(masked, "abc/def/ghi") || !strings.HasPrefix(masked, "rtmp://rtmp.example/") {
-		t.Errorf("MaskedOutputURL = %q", masked)
-	}
 }
 
 func TestRTMPValidation(t *testing.T) {
@@ -277,19 +273,31 @@ func TestDurationNumberSeconds(t *testing.T) {
 	}
 }
 
-func TestMaskSecret(t *testing.T) {
-	cases := map[string]string{
-		"":        "",
-		"abc":     "***",
-		"abcd":    "***",
-		"abcde":   "abcd***",
-		"abcd/ef": "abcd***",
-		"ключик":  "ключ***",
-	}
-	for in, want := range cases {
-		if got := MaskSecret(in); got != want {
-			t.Errorf("MaskSecret(%q) = %q, want %q", in, got, want)
+func TestFallbackAlertDelayConfig(t *testing.T) {
+	for _, tc := range []struct {
+		body, override string
+		want           time.Duration
+	}{
+		{"uptime_kuma:\n  enabled: true\n  push_url: http://127.0.0.1/api/push/fixture\n", "", 0},
+		{"uptime_kuma:\n  fallback_alert_delay: 30s\n", "", 30 * time.Second},
+		{"uptime_kuma:\n  fallback_alert_delay: 30s\n", "0s", 0},
+		{"", "2m", 2 * time.Minute},
+	} {
+		env := map[string]string{}
+		if tc.override != "" {
+			env["RADIO_KUMA_FALLBACK_ALERT_DELAY"] = tc.override
 		}
+		cfg, err := Load([]byte(minimalYAML(tc.body)), lookupFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.UptimeKuma.FallbackAlertDelay.Duration(); got != tc.want {
+			t.Errorf("fallback alert delay = %s, want %s", got, tc.want)
+		}
+	}
+	_, err := Load([]byte(minimalYAML("uptime_kuma:\n  fallback_alert_delay: -1s\n")), lookupFrom(nil))
+	if err == nil {
+		t.Fatal("negative fallback alert delay accepted")
 	}
 }
 
@@ -303,23 +311,42 @@ func TestRedactURLKey(t *testing.T) {
 	if strings.Contains(got, "secret-key-1234") {
 		t.Errorf("secret leaked: %q", got)
 	}
-	if !strings.Contains(got, "secr***") {
+	if !strings.Contains(got, "[redacted]") {
 		t.Errorf("expected masked key in %q", got)
 	}
 }
 
 func TestRedactFullURL(t *testing.T) {
-	cfg, err := Load([]byte("rtmp:\n  full_url: \"rtmp://rtmp.example/live/abc/def/ghi\"\n"), lookupFrom(nil))
+	cfg := Default()
+	cfg.RTMP.FullURL = "rtmp://fixture-user:fixture-pass@127.0.0.1/live/fixture%2Fkey?token=fixture-query"
+	cfg.UptimeKuma.PushURL = "http://127.0.0.1/api/push/fixture-kuma"
+	line := cfg.RTMP.FullURL + " Broken pipe: fixture-user fixture-pass fixture/key fixture%2Fkey fixture-query fixture-kuma"
+	got := cfg.Redact(line)
+	if strings.Contains(got, "fixture") || !strings.Contains(got, "Broken pipe") {
+		t.Errorf("unexpected redaction of synthetic credentials: %q", got)
+	}
+}
+
+func TestPersistenceAndFallbackConfig(t *testing.T) {
+	cfg, err := Load([]byte(minimalYAML("")), lookupFrom(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	line := "ffmpeg error: rtmp://rtmp.example/live/abc/def/ghi: Broken pipe"
-	got := cfg.Redact(line)
-	if strings.Contains(got, "abc/def/ghi") || strings.Contains(got, "/live/") {
-		t.Errorf("unexpected redaction: %q", got)
+	if !filepath.IsAbs(cfg.Audio.StateFile) || filepath.Base(cfg.Audio.StateFile) != "player_state.json" || cfg.Audio.FallbackFile != "" || cfg.Video.FallbackImage != "" {
+		t.Fatalf("unexpected persistence/fallback defaults: %+v %+v", cfg.Audio, cfg.Video)
 	}
-	if !strings.Contains(got, "rtmp://rtmp.example/live***") {
-		t.Errorf("unexpected redaction: %q", got)
+	cfg, err = Load([]byte(minimalYAML("audio:\n  state_file: 'custom.json'\n  fallback_file: 'tone.wav'\nvideo:\n  fallback_image: 'bars.jpg'\n")), lookupFrom(map[string]string{
+		"RADIO_AUDIO_STATE_FILE": "", "RADIO_AUDIO_FALLBACK_FILE": "override.wav", "RADIO_VIDEO_FALLBACK_IMAGE": "override.jpg",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Audio.StateFile != "" || !filepath.IsAbs(cfg.Audio.FallbackFile) || filepath.Base(cfg.Audio.FallbackFile) != "override.wav" || !filepath.IsAbs(cfg.Video.FallbackImage) || filepath.Base(cfg.Video.FallbackImage) != "override.jpg" {
+		t.Fatalf("unexpected persistence/fallback overrides: %+v %+v", cfg.Audio, cfg.Video)
+	}
+	_, err = Load([]byte(minimalYAML("audio:\n  state_file: 'same.wav'\n  fallback_file: 'same.wav'\n")), lookupFrom(nil))
+	if err == nil || !strings.Contains(err.Error(), "audio.state_file") {
+		t.Fatalf("expected colliding state path to be rejected, got %v", err)
 	}
 }
 

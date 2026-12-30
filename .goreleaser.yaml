@@ -37,6 +37,9 @@ archives:
       - CODE_OF_CONDUCT.md
       - SECURITY.md
       - config.example.yaml
+      - docs/rest-api.md
+      - packaging/systemd/foldercast.service
+      - packaging/sysusers/foldercast.conf
       - src: assets/fonts/LICENSE-DejaVu.txt
         dst: licenses/LICENSE-DejaVu.txt
       - src: assets/fonts/AUTHORS-DejaVu.txt

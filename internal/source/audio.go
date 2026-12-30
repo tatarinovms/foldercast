@@ -6,18 +6,22 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 // PCM format fed to the long-lived encoder through stdin.
 const (
+	PCMFormat      = "s16le"
 	SampleRate     = 44100
 	Channels       = 2
 	BytesPerSample = 2
+	BytesPerFrame  = Channels * BytesPerSample
 	// BytesPerSecond is the PCM data rate: 44100 Hz * 2 ch * 2 bytes.
 	BytesPerSecond = SampleRate * Channels * BytesPerSample
 )
@@ -33,16 +37,55 @@ type Stream interface {
 // OpenClip starts an FFmpeg decoder process that decodes path (any format
 // FFmpeg understands) to raw s16le stereo 44.1 kHz PCM on stdout.
 func OpenClip(ctx context.Context, ffmpegPath, path string) (Stream, error) {
-	args := []string{
-		"-hide_banner", "-loglevel", "error", "-nostdin",
-		"-i", path,
+	f, err := OpenLocalMedia(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return OpenPCM(ctx, ffmpegPath, f, 0, false)
+}
+
+// OpenLocalMedia opens only nonempty regular files. Nonblocking open avoids
+// hanging on a FIFO even if a configured path is replaced during an outage.
+func OpenLocalMedia(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("not a nonempty regular file")
+	}
+	return f, nil
+}
+
+// OpenPCM inherits the verified file descriptor so path replacement between
+// identity validation and decoder startup cannot seek into a different file.
+// frames is elapsed playback at SampleRate; FFmpeg performs an accurate input
+// seek (to microsecond precision, subject to the source format's timestamps).
+func OpenPCM(ctx context.Context, ffmpegPath string, f *os.File, frames int64, loop bool) (Stream, error) {
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-protocol_whitelist", "file,pipe", "-threads", "1"}
+	if frames > 0 {
+		us := frames * 1_000_000 / SampleRate
+		args = append(args, "-ss", fmt.Sprintf("%d.%06d", us/1_000_000, us%1_000_000))
+	}
+	if loop {
+		// Don't burn CPU looping decoder errors on a broken fallback file.
+		args = append(args, "-xerror", "-stream_loop", "-1")
+	}
+	args = append(args, "-i", "/proc/self/fd/3",
 		"-vn", "-sn", "-dn",
 		"-map", "0:a:0",
-		"-f", "s16le", "-acodec", "pcm_s16le",
+		"-f", PCMFormat, "-acodec", "pcm_s16le",
 		"-ar", strconv.Itoa(SampleRate), "-ac", strconv.Itoa(Channels),
 		"pipe:1",
-	}
+	)
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd.ExtraFiles = []*os.File{f}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("decoder stdout pipe: %w", err)

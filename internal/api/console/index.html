@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Foldercast Operator</title>
+  <link rel="stylesheet" href="/admin/console.css">
+  <script defer src="/admin/console.js"></script>
+</head>
+<body>
+  <a class="jump" href="#workspace">Skip to workspace</a>
+  <div class="layout">
+    <header class="rail">
+      <div class="brand"><span class="mark" aria-hidden="true">◉</span><div><strong>Foldercast</strong><small>Operator console</small></div></div>
+      <nav aria-label="Operator views">
+        <a href="#on-air" aria-current="page">On Air</a><a href="#library">Library</a><a href="#schedule">Schedule</a><a href="#history">History</a><a href="#settings">Settings</a>
+      </nav>
+      <p class="rail-note" id="version">Local console</p>
+    </header>
+    <main id="workspace">
+      <header class="top">
+        <div><p class="eyebrow">CONTROL ROOM</p><h1 id="page-title">On Air</h1></div>
+        <div class="pill" id="air-state" data-state="waiting" role="status">Connecting…</div>
+      </header>
+      <div class="feedback" id="feedback" role="status" hidden></div>
+      <div class="workspace-grid" id="workspace-grid">
+        <section class="stack" data-view="on-air" aria-label="Stream monitor">
+          <article class="card playout">
+            <div class="row"><h2>Playout</h2><button id="skip" type="button" class="primary" disabled>Skip current</button></div>
+            <p class="label">CURRENT</p><p class="track" id="current">—</p>
+            <div class="elapsed"><span class="label">ELAPSED</span><output id="elapsed">—</output></div>
+            <div class="next"><span class="label">UP NEXT <span class="muted">/ PREVIEW</span></span><strong id="next">—</strong><small id="next-detail"></small></div>
+          </article>
+          <article class="card">
+            <h2>Stream health</h2>
+            <dl class="stats">
+              <div><dt>Service uptime</dt><dd id="uptime">—</dd></div>
+              <div><dt>Encoder restarts</dt><dd id="restarts">—</dd></div>
+              <div><dt>Last output progress</dt><dd id="progress">—</dd></div>
+              <div><dt>Last library scan</dt><dd id="last-scan">—</dd></div>
+            </dl>
+            <p id="diagnostics" class="notice" hidden></p>
+          </article>
+        </section>
+        <section class="card" data-view="library" aria-labelledby="library-title" hidden>
+          <div class="row"><h2 id="library-title">Track library</h2><div class="item-actions"><a class="button" href="#queue">View queue</a><button id="rescan" type="button" disabled>Rescan</button></div></div>
+          <form id="search-form" class="search"><label for="search">Filter tracks</label><div><input id="search" type="search" maxlength="100" placeholder="Track or folder"><button type="submit">Find</button></div></form>
+          <ul id="tracks" class="records"></ul>
+          <div class="row pagination"><button id="prev-page" type="button" disabled>Previous</button><span id="track-count" class="muted">—</span><button id="next-page" type="button" disabled>Next</button></div>
+        </section>
+        <aside class="card queue" id="queue" aria-labelledby="queue-title">
+          <div class="row"><h2 id="queue-title">Operator queue</h2><span class="count" id="queue-count">—</span></div>
+          <p class="muted">Queued tracks play before automation, without restarting the encoder.</p>
+          <ol id="queue-list" class="records"></ol>
+          <p class="muted" id="queue-empty">Loading queue…</p>
+          <div class="queue-actions">
+            <button type="button" id="queue-edit" disabled>Edit queue</button>
+            <a class="button" href="#library" id="browse">Browse library</a>
+            <button type="button" id="queue-save" class="primary" hidden>Save queue</button>
+            <button type="button" id="queue-cancel" hidden>Discard edits</button>
+          </div>
+          <p class="notice" id="queue-stale" hidden>Live queue changed. Discard edits and reload before editing again.</p>
+        </aside>
+        <section class="card full" data-view="schedule" aria-labelledby="schedule-title" hidden>
+          <h2 id="schedule-title">Weekly schedule</h2><p class="muted" id="schedule-summary"></p>
+          <ul class="records" id="schedule-list"></ul>
+        </section>
+        <section class="card full" data-view="history" aria-labelledby="history-title" hidden>
+          <div class="row"><h2 id="history-title">Playback history</h2><button type="button" id="history-refresh">Refresh</button></div>
+          <p class="muted">Last 100 track starts written to the encoder, newest first. Jingles and fallback are excluded.</p>
+          <ul class="records" id="history-list"></ul>
+        </section>
+        <section class="card full" data-view="settings" aria-labelledby="settings-title" hidden>
+          <h2 id="settings-title">Settings</h2>
+          <p class="notice" id="settings-pending" role="status" hidden>Saved settings are pending restart. The running service has not changed. Restart it manually when ready.</p>
+          <p>Changes are saved to YAML for the next start. Saving does not restart the service or test any destination.</p>
+          <p class="muted">Credentials, destination URLs, paths and listener settings are managed outside this panel through YAML or environment variables. They are never displayed here.</p>
+          <p id="settings-message" role="status">Loading settings…</p>
+          <form id="settings-form" class="stack" novalidate>
+            <div id="settings-fields" class="settings-grid"></div>
+            <div class="item-actions">
+              <button id="settings-save" type="submit" class="primary" disabled>Save for next restart</button>
+              <button id="settings-reload" type="button">Reload / discard draft</button>
+            </div>
+          </form>
+          <details>
+            <summary>Running configuration (read-only)</summary>
+            <div id="settings-list" class="settings-grid"></div>
+          </details>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

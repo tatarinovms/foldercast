@@ -22,6 +22,12 @@ var (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		ctx, stop := rsignal.NotifyContext(context.Background())
+		code := doctorCommand(ctx, os.Args[2:], os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
+	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "folder-radio: %v\n", err)
 		os.Exit(1)
@@ -40,24 +46,40 @@ func run(args []string) error {
 		fmt.Printf("folder-radio %s (commit %s, built %s)\n", version, commit, date)
 		return nil
 	}
-	cfg, err := config.LoadFile(*cfgPath)
+	cfg, settings, err := config.LoadFileWithSettings(*cfgPath)
 	if err != nil {
-		return fmt.Errorf("config: %w", err)
+		// Loading may fail before a Config is available (e.g. on file I/O).
+		env := config.Config{
+			HTTP:       config.HTTP{AdminToken: os.Getenv("RADIO_HTTP_ADMIN_TOKEN")},
+			RTMP:       config.RTMP{URL: os.Getenv("RADIO_RTMP_URL"), Key: os.Getenv("RADIO_RTMP_KEY"), FullURL: os.Getenv("RADIO_RTMP_FULL_URL")},
+			UptimeKuma: config.UptimeKuma{PushURL: os.Getenv("RADIO_KUMA_PUSH_URL")},
+		}
+		return fmt.Errorf("config: %s", env.Redact(err.Error()))
 	}
-	logger := newLogger(cfg.Log.Level)
+	redact := cfg.Redactor()
+	logger := newLogger(cfg.Log.Level, redact)
 	logger.Info("folder-radio starting", "version", version, "commit", commit, "built", date)
-	app, err := newApp(cfg, logger)
-	if err != nil {
-		return err
-	}
-	defer app.Close()
-
 	ctx, stop := rsignal.NotifyContext(context.Background())
 	defer stop()
-	return app.Run(ctx)
+	app, err := newApp(ctx, cfg, logger)
+	if ctx.Err() != nil {
+		if app != nil {
+			app.Close()
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s", redact(err.Error()))
+	}
+	defer app.Close()
+	app.settings = settings
+	if err := app.Run(ctx); err != nil {
+		return fmt.Errorf("%s", redact(err.Error()))
+	}
+	return nil
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(level string, redact func(string) string) *slog.Logger {
 	var lvl slog.Level
 	switch level {
 	case "debug":
@@ -69,5 +91,17 @@ func newLogger(level string) *slog.Logger {
 	default:
 		lvl = slog.LevelInfo
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl}))
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl, ReplaceAttr: redactAttr(redact)}))
+}
+
+func redactAttr(redact func(string) string) func([]string, slog.Attr) slog.Attr {
+	return func(_ []string, attr slog.Attr) slog.Attr {
+		switch attr.Value.Kind() {
+		case slog.KindString:
+			attr.Value = slog.StringValue(redact(attr.Value.String()))
+		case slog.KindAny:
+			attr.Value = slog.StringValue(redact(fmt.Sprint(attr.Value.Any())))
+		}
+		return attr
+	}
 }

@@ -20,18 +20,25 @@ type Track struct {
 	Rel     string    `json:"rel"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"-"`
+	Folder  string    `json:"-"` // empty for the legacy root
+	Artist  string    `json:"-"`
 }
 
 // ProbeFunc validates that an audio file is decodable. Returning an error
 // excludes the file from the playlist.
 type ProbeFunc func(path string, size int64, modTime time.Time) error
 
+// ContextProbeFunc is the cancellable form of ProbeFunc.
+type ContextProbeFunc func(ctx context.Context, path string, size int64, modTime time.Time) error
+
 // Options controls a directory scan.
 type Options struct {
-	Extensions []string
-	Recursive  bool
-	Shuffle    bool
-	Probe      ProbeFunc
+	Extensions   []string
+	Recursive    bool
+	Shuffle      bool
+	Probe        ProbeFunc
+	ProbeContext ContextProbeFunc         // preferred when set
+	ReadArtist   func(path string) string // optional, cached by Library
 }
 
 // Outcome is the result of a single directory scan.
@@ -45,7 +52,14 @@ type Outcome struct {
 // has at least one audio stream.
 func FFprobeProber(ffprobe string, timeout time.Duration) func(path string) error {
 	return func(path string) error {
-		return probeWithFFprobe(ffprobe, timeout, path, "a:0", "stream=codec_type")
+		return probeWithFFprobe(context.Background(), ffprobe, timeout, path, "a:0", "stream=codec_type")
+	}
+}
+
+// FFprobeContextProber ties the decoder check to both the rescan and timeout.
+func FFprobeContextProber(ffprobe string, timeout time.Duration) ContextProbeFunc {
+	return func(ctx context.Context, path string, _ int64, _ time.Time) error {
+		return probeWithFFprobe(ctx, ffprobe, timeout, path, "a:0", "stream=codec_type")
 	}
 }
 
@@ -53,15 +67,15 @@ func FFprobeProber(ffprobe string, timeout time.Duration) func(path string) erro
 // file has a video stream with a known codec.
 func FFprobeImageProber(ffprobe string, timeout time.Duration) func(path string) error {
 	return func(path string) error {
-		return probeWithFFprobe(ffprobe, timeout, path, "v:0", "stream=codec_name")
+		return probeWithFFprobe(context.Background(), ffprobe, timeout, path, "v:0", "stream=codec_name")
 	}
 }
 
-func probeWithFFprobe(ffprobe string, timeout time.Duration, path, stream, entries string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func probeWithFFprobe(ctx context.Context, ffprobe string, timeout time.Duration, path, stream, entries string) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffprobe,
-		"-v", "error",
+		"-v", "error", "-protocol_whitelist", "file,pipe",
 		"-select_streams", stream,
 		"-show_entries", entries,
 		"-of", "csv=p=0",
@@ -104,7 +118,15 @@ func probeWithFFprobe(ffprobe string, timeout time.Duration, path, stream, entri
 // Scan returns a non-nil error only when the root directory itself is missing
 // or unreadable.
 func Scan(root string, opts Options) (Outcome, error) {
+	return ScanContext(context.Background(), root, opts)
+}
+
+// ScanContext stops between filesystem entries and can cancel context-aware probes.
+func ScanContext(ctx context.Context, root string, opts Options) (Outcome, error) {
 	var out Outcome
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
 	st, err := os.Stat(root)
 	if err != nil {
 		return out, fmt.Errorf("folder %q: %w", root, err)
@@ -135,11 +157,15 @@ func Scan(root string, opts Options) (Outcome, error) {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("empty file skipped: %s", rel))
 			return
 		}
-		if opts.Probe != nil {
-			if err := opts.Probe(path, info.Size(), info.ModTime()); err != nil {
-				out.Warnings = append(out.Warnings, fmt.Sprintf("broken file skipped: %s: %v", rel, err))
-				return
-			}
+		var probeErr error
+		if opts.ProbeContext != nil {
+			probeErr = opts.ProbeContext(ctx, path, info.Size(), info.ModTime())
+		} else if opts.Probe != nil {
+			probeErr = opts.Probe(path, info.Size(), info.ModTime())
+		}
+		if probeErr != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("broken file skipped: %s: %v", rel, probeErr))
+			return
 		}
 		out.Tracks = append(out.Tracks, Track{
 			Path:    path,
@@ -152,6 +178,9 @@ func Scan(root string, opts Options) (Outcome, error) {
 	var walk func(dir, relDir string, entries []os.DirEntry)
 	walk = func(dir, relDir string, entries []os.DirEntry) {
 		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return
+			}
 			name := entry.Name()
 			if entry.Type()&os.ModeSymlink != 0 {
 				// Never follow or include symlinks.
@@ -191,6 +220,9 @@ func Scan(root string, opts Options) (Outcome, error) {
 	}
 
 	walk(root, "", entries)
+	if ctx.Err() != nil {
+		return Outcome{}, ctx.Err()
+	}
 
 	sort.SliceStable(out.Tracks, func(i, j int) bool { return out.Tracks[i].Rel < out.Tracks[j].Rel })
 	return out, nil

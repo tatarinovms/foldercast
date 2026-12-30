@@ -1,8 +1,12 @@
 package library
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math/rand"
+	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -21,8 +25,10 @@ type Diff struct {
 // atomically under a write lock, so readers using Snapshot never observe
 // intermediate states.
 type Library struct {
-	folder string
-	opts   Options
+	folder  string
+	folders []folderRoot
+	opts    Options
+	scanMu  sync.Mutex
 
 	mu         sync.RWMutex
 	snapshot   []Track
@@ -43,13 +49,30 @@ type probeCacheEntry struct {
 	size    int64
 	modTime time.Time
 	errText string
+	artist  string
 }
+
+type folderRoot struct{ name, path string }
 
 // New creates a Library for folder. A folder unreadable on Rescan yields an
 // error and an empty snapshot (the service falls back to fallback mode).
 func New(folder string, opts Options) *Library {
+	return NewFolders(folder, nil, opts)
+}
+
+// NewFolders scans the legacy root first, then named roots in name order.
+func NewFolders(legacy string, named map[string]string, opts Options) *Library {
+	folders := make([]folderRoot, 0, len(named)+1)
+	if legacy != "" {
+		folders = append(folders, folderRoot{path: legacy})
+	}
+	for name, path := range named {
+		folders = append(folders, folderRoot{name, path})
+	}
+	sort.Slice(folders, func(i, j int) bool { return folders[i].name < folders[j].name })
 	return &Library{
-		folder:     folder,
+		folder:     legacy,
+		folders:    folders,
 		opts:       opts,
 		probeCache: make(map[string]probeCacheEntry),
 		warned:     make(map[string]struct{}),
@@ -82,7 +105,7 @@ func (l *Library) LastRescan() time.Time {
 	return l.lastRescan
 }
 
-func (l *Library) cachedProbe(path string, size int64, mtime time.Time) error {
+func (l *Library) cachedProbe(ctx context.Context, path string, size int64, mtime time.Time) error {
 	l.probeMu.Lock()
 	if l.probeSeen == nil {
 		l.probeSeen = make(map[string]bool)
@@ -95,20 +118,28 @@ func (l *Library) cachedProbe(path string, size int64, mtime time.Time) error {
 		}
 		return nil
 	}
-	probe := l.opts.Probe
 	l.probeMu.Unlock()
 
 	var err error
-	if probe != nil {
-		err = probe(path, size, mtime)
+	if l.opts.ProbeContext != nil {
+		err = l.opts.ProbeContext(ctx, path, size, mtime)
+	} else if l.opts.Probe != nil {
+		err = l.opts.Probe(path, size, mtime)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	errText := ""
 	if err != nil {
 		errText = err.Error()
 	}
 
+	var artist string
+	if err == nil && l.opts.ReadArtist != nil {
+		artist = l.opts.ReadArtist(path)
+	}
 	l.probeMu.Lock()
-	l.probeCache[path] = probeCacheEntry{size: size, modTime: mtime, errText: errText}
+	l.probeCache[path] = probeCacheEntry{size: size, modTime: mtime, errText: errText, artist: artist}
 	l.probeMu.Unlock()
 	if err != nil {
 		return errors.New(errText)
@@ -162,8 +193,18 @@ func (l *Library) pruneProbeCache() {
 // and reports the diff. Warnings are deduplicated: each distinct warning is
 // returned only once until the condition disappears.
 func (l *Library) Rescan() (Diff, error) {
+	return l.RescanContext(context.Background())
+}
+
+// RescanContext leaves the last published snapshot intact on cancellation.
+func (l *Library) RescanContext(ctx context.Context) (Diff, error) {
+	l.scanMu.Lock()
+	defer l.scanMu.Unlock()
+	if ctx.Err() != nil {
+		return Diff{}, ctx.Err()
+	}
 	now := time.Now()
-	if l.folder == "" {
+	if len(l.folders) == 0 {
 		l.mu.Lock()
 		l.lastRescan = now
 		l.mu.Unlock()
@@ -171,21 +212,51 @@ func (l *Library) Rescan() (Diff, error) {
 	}
 
 	l.resetProbeSeen()
-	outcome, err := Scan(l.folder, Options{
-		Extensions: l.opts.Extensions,
-		Recursive:  l.opts.Recursive,
-		Probe:      l.cachedProbe,
-	})
-
-	if err == nil {
+	var newTracks []Track
+	var warnings []string
+	var scanErrors []error
+	var skipped int
+	for _, root := range l.folders {
+		out, err := ScanContext(ctx, root.path, Options{
+			Extensions:   l.opts.Extensions,
+			Recursive:    l.opts.Recursive,
+			ProbeContext: l.cachedProbe,
+		})
+		if ctx.Err() != nil {
+			return Diff{}, ctx.Err()
+		}
+		if err != nil {
+			scanErrors = append(scanErrors, err)
+			continue
+		}
+		for _, w := range out.Warnings {
+			if root.name != "" {
+				w = fmt.Sprintf("%s: %s", root.name, w)
+			}
+			warnings = append(warnings, w)
+		}
+		skipped += out.SkippedSubdirs
+		l.probeMu.Lock()
+		for _, t := range out.Tracks {
+			t.Artist = l.probeCache[t.Path].artist
+			t.Folder = root.name
+			if root.name != "" {
+				t.Rel = filepath.Join(root.name, t.Rel)
+			}
+			newTracks = append(newTracks, t)
+		}
+		l.probeMu.Unlock()
+	}
+	var err error
+	if len(scanErrors) == len(l.folders) {
+		err = errors.Join(scanErrors...)
+	} else {
+		for _, scanErr := range scanErrors {
+			warnings = append(warnings, scanErr.Error())
+		}
 		l.pruneProbeCache()
 	}
-	warnings := l.filterWarnings(outcome.Warnings)
-
-	var newTracks []Track
-	if err == nil {
-		newTracks = outcome.Tracks
-	}
+	warnings = l.filterWarnings(warnings)
 
 	l.mu.Lock()
 	old := l.snapshot
@@ -212,7 +283,7 @@ func (l *Library) Rescan() (Diff, error) {
 	l.mu.Unlock()
 
 	diff.Warnings = warnings
-	diff.SkippedSubdirs = outcome.SkippedSubdirs
+	diff.SkippedSubdirs = skipped
 	return diff, err
 }
 

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,45 @@ import (
 
 func newTestLib(folder string, probe ProbeFunc) *Library {
 	return New(folder, Options{Extensions: testExts, Recursive: true, Probe: probe})
+}
+
+func TestRescanCancellationKeepsSnapshotAndDoesNotCacheFailure(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "a.mp3"), 10)
+	started := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	lib := New(root, Options{Extensions: testExts, ProbeContext: func(probeCtx context.Context, path string, _ int64, _ time.Time) error {
+		if filepath.Base(path) == "b.mp3" && probeCtx == ctx {
+			close(started)
+			<-probeCtx.Done()
+			return probeCtx.Err()
+		}
+		return nil
+	}})
+	if _, err := lib.Rescan(); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "b.mp3"), 10)
+	done := make(chan error, 1)
+	go func() { _, err := lib.RescanContext(ctx); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("rescan never entered probe")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || lib.Size() != 1 {
+			t.Fatalf("canceled rescan: %v, snapshot len=%d", err, lib.Size())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled rescan did not finish")
+	}
+	if _, err := lib.Rescan(); err != nil || lib.Size() != 2 {
+		t.Fatalf("recovery rescan: %v, snapshot len=%d", err, lib.Size())
+	}
 }
 
 func TestRescanAddRemove(t *testing.T) {

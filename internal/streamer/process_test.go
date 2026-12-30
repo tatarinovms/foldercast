@@ -2,7 +2,6 @@ package streamer
 
 import (
 	"bytes"
-	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -17,10 +16,15 @@ import (
 
 func TestProgressFeedLine(t *testing.T) {
 	p := newProgress()
-	old := time.Now().Add(-time.Hour)
-	p.lastUpdate = old
 	p.feedLine("frame=30")
 	p.feedLine("total_size=12345")
+	p.feedLine("progress=continue")
+	p.feedLine("out_time_us=N/A")
+	p.feedLine("out_time_us=-1")
+	p.feedLine("out_time_us=0")
+	if !p.LastAdvance().IsZero() {
+		t.Fatal("non-output fields or non-positive timestamps counted as progress")
+	}
 	p.feedLine("out_time_us=1000000")
 	if p.Frames() != 30 {
 		t.Errorf("Frames = %d", p.Frames())
@@ -31,19 +35,34 @@ func TestProgressFeedLine(t *testing.T) {
 	if p.OutTime() != 1000000 {
 		t.Errorf("OutTime = %d", p.OutTime())
 	}
-	if !p.LastUpdate().After(old) {
-		t.Error("LastUpdate not advanced after out_time_us")
+	old := time.Now().Add(-time.Hour)
+	p.lastAdvance = old
+	for _, line := range []string{"progress=continue", "progress=end", "out_time_us=1000000", "out_time_us=999999", "out_time_us=N/A", "garbage"} {
+		p.feedLine(line)
+		if p.LastAdvance() != old || p.OutTime() != 1000000 {
+			t.Fatalf("%q incorrectly advanced the output clock", line)
+		}
 	}
-	p2 := newProgress()
-	p2.lastUpdate = old
-	p2.feedLine("progress=continue")
-	if !p2.LastUpdate().After(old) {
-		t.Error("LastUpdate not advanced after progress line")
+	p.feedLine("out_time_us=1000001")
+	if !p.LastAdvance().After(old) {
+		t.Error("clock did not advance on a new high timestamp")
 	}
-	p2.feedLine("garbage line without equals")
-	p2.feedLine("out_time_us=notanumber")
-	if p2.OutTime() != 0 {
-		t.Errorf("bad out_time_us parsed: %d", p2.OutTime())
+}
+
+func TestOutputHealthRejectsLiveSessionWithStaleClock(t *testing.T) {
+	s := &Session{progress: newProgress(), progressTimeout: time.Minute, done: make(chan struct{})}
+	if at, ok := s.OutputHealth(); ok || !at.IsZero() {
+		t.Fatal("healthy without advancing output")
+	}
+	s.progress.feedLine("out_time_us=1")
+	if _, ok := s.OutputHealth(); !ok {
+		t.Fatal("fresh output should be healthy")
+	}
+	s.progress.lastAdvance = time.Now().Add(-2 * time.Minute)
+	s.progress.feedLine("out_time_us=1")
+	s.progress.feedLine("progress=continue")
+	if _, ok := s.OutputHealth(); ok {
+		t.Fatal("stalled process is still alive but should be unhealthy before watchdog kills it")
 	}
 }
 
@@ -105,7 +124,7 @@ func TestRunnerRedactsStderrAndExitError(t *testing.T) {
 	if strings.Contains(sess.LastStderr(), secret) {
 		t.Errorf("secret leaked into LastStderr: %s", sess.LastStderr())
 	}
-	if !strings.Contains(sess.LastStderr(), "secr***") {
+	if !strings.Contains(sess.LastStderr(), "[redacted]") {
 		t.Errorf("expected masked key in LastStderr, got: %s", sess.LastStderr())
 	}
 	if !strings.Contains(logBuf.String(), "Connection refused") {
@@ -115,7 +134,10 @@ func TestRunnerRedactsStderrAndExitError(t *testing.T) {
 
 func TestRunnerWatchdogKillsStalledProcess(t *testing.T) {
 	cfg := testConfig(t)
-	script := writeScript(t, `exec sleep 30`)
+	script := writeScript(t, `while :; do
+  printf 'out_time_us=500000\nout_time_us=400000\nprogress=continue\n' >&3
+  sleep 0.02
+ done`)
 	r := &Runner{FFmpegPath: script, ProgressTimeout: 200 * time.Millisecond}
 	sess, err := r.Start(BuildInput{Config: cfg, Mode: config.ModeFallback, FontFile: "/f.ttf", OutputURL: cfg.OutputURL()})
 	if err != nil {
@@ -131,8 +153,11 @@ func TestRunnerWatchdogKillsStalledProcess(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("watchdog took too long: %v", elapsed)
 	}
-	if !sess.WatchdogFired() {
-		t.Error("WatchdogFired() = false")
+	if !sess.WatchdogFired() || sess.Progress().OutTime() != 500000 {
+		t.Error("watchdog did not kill a process reporting repeated/regressing output timestamps")
+	}
+	if _, ok := sess.OutputHealth(); ok {
+		t.Error("exited session reported as healthy")
 	}
 }
 
@@ -230,5 +255,4 @@ func TestRunnerRealFFmpegFallbackToFile(t *testing.T) {
 	if strings.Contains(stderr, "Error") {
 		t.Errorf("ffmpeg reported errors: %s", stderr)
 	}
-	_ = fmt.Sprint()
 }
